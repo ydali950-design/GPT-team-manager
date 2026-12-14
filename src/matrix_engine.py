@@ -336,7 +336,7 @@ class MatrixEngine:
         return self._run_with_proxy_retry(_try_oauth)
 
     def sync_workspace_members_to_matrix(self) -> int:
-        """Ensure every synced Workspace member (including Mothers) has an entry in seat_credentials."""
+        """Mirror synced Workspace members while respecting explicit local deletions."""
         mothers = list_configured_mothers(self.settings)
         snaps = {s["profile"]: s for s in self.db.list_mother_snapshots()}
         merged = [{**snaps.get(m["profile"], {}), **m} for m in mothers]
@@ -354,14 +354,14 @@ class MatrixEngine:
                 continue
             for mem in ws.get("members") or []:
                 em = str(mem.get("email") or "").strip().casefold()
-                if not em:
+                if not em or self.db.is_locally_deleted(em, wid):
                     continue
                 is_deact = str(mem.get("status") or "").lower() == "deactivated"
                 mem_uid = str(mem.get("user_id") or mem.get("id") or "")
                 mem_role = str(mem.get("role") or "")
                 cur = existing_map.get((em, wid))
                 if cur is None:
-                    self.db.upsert_seat_credential(
+                    cid = self.db.upsert_seat_credential(
                         em,
                         wid,
                         team_user_id=mem_uid,
@@ -370,8 +370,9 @@ class MatrixEngine:
                         seat_status="abnormal" if is_deact else "active",
                         notify=False,
                     )
-                    added += 1
-                    changed = True
+                    if cid:
+                        added += 1
+                        changed = True
                 elif is_deact and cur.get("seat_status") != "kicked":
                     self.db.upsert_seat_credential(
                         em,

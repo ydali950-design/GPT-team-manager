@@ -414,6 +414,14 @@ class AccountDB:
                 );
                 CREATE INDEX IF NOT EXISTS idx_seat_ws ON seat_credentials(workspace_id, seat_status);
                 CREATE INDEX IF NOT EXISTS idx_seat_email ON seat_credentials(email);
+
+                -- An empty seat_id suppresses the account and every seat for its email.
+                CREATE TABLE IF NOT EXISTS local_deletions (
+                    email TEXT NOT NULL,
+                    seat_id TEXT NOT NULL DEFAULT '',
+                    deleted_at TEXT NOT NULL,
+                    PRIMARY KEY(email, seat_id)
+                );
                 """
             )
             cols = {r[1] for r in conn.execute("PRAGMA table_info(child_accounts)").fetchall()}
@@ -596,8 +604,13 @@ class AccountDB:
             return {"added": 0, "updated": 0, "skipped": skipped, "errors": errors}
 
         emails = list(parsed_by_email.keys())
-        with self._write_lock:
-            conn = self._conn()
+        with self._write_lock, self._conn() as conn:
+            # A valid explicit import restores local visibility, including when
+            # overwrite_secrets=False preserves an existing account's credentials.
+            restored = conn.executemany(
+                "DELETE FROM local_deletions WHERE email = ?",
+                [(email,) for email in emails],
+            ).rowcount
             existing_map: dict[str, tuple[str, str, str, str]] = {}
             for off in range(0, len(emails), 500):
                 chunk = emails[off : off + 500]
@@ -665,8 +678,7 @@ class AccountDB:
                     """,
                     updates,
                 )
-            conn.commit()
-        if added or updated:
+        if added or updated or restored:
             self.notify_change()
         return {"added": added, "updated": updated, "skipped": skipped, "errors": errors[:20]}
 
@@ -977,31 +989,31 @@ class AccountDB:
             conn = self._conn()
             placeholders = ",".join("?" for _ in clean)
             extra = " AND status != 'running'" if skip_running else ""
-            if skip_running:
+            with conn:
+                # This write locks the same selection used below until commit.
                 conn.execute(
-                    f"DELETE FROM seat_credentials WHERE account_id IN (SELECT id FROM child_accounts WHERE id IN ({placeholders}) AND status != 'running') "
-                    f"OR lower(email) IN (SELECT lower(email) FROM child_accounts WHERE id IN ({placeholders}) AND status != 'running')",
-                    tuple(clean) + tuple(clean),
+                    "INSERT OR REPLACE INTO local_deletions (email, seat_id, deleted_at) "
+                    f"SELECT email, '', ? FROM child_accounts WHERE id IN ({placeholders}){extra}",
+                    (utc_now(), *clean),
+                )
+                deleted_ids = {
+                    str(r[0]) for r in conn.execute(
+                        f"SELECT id FROM child_accounts WHERE id IN ({placeholders}){extra}", tuple(clean)
+                    )
+                }
+                conn.execute(
+                    f"DELETE FROM seat_credentials WHERE account_id IN (SELECT id FROM child_accounts WHERE id IN ({placeholders}){extra}) "
+                    f"OR lower(email) IN (SELECT lower(email) FROM child_accounts WHERE id IN ({placeholders}){extra})",
+                    (*clean, *clean),
                 )
                 conn.execute(
-                    f"DELETE FROM account_logs WHERE account_id IN (SELECT id FROM child_accounts WHERE id IN ({placeholders}) AND status != 'running')",
+                    f"DELETE FROM account_logs WHERE account_id IN (SELECT id FROM child_accounts WHERE id IN ({placeholders}){extra})",
                     tuple(clean),
                 )
-            else:
-                conn.execute(
-                    f"DELETE FROM seat_credentials WHERE account_id IN ({placeholders}) "
-                    f"OR lower(email) IN (SELECT lower(email) FROM child_accounts WHERE id IN ({placeholders}))",
-                    tuple(clean) + tuple(clean),
+                cur = conn.execute(
+                    f"DELETE FROM child_accounts WHERE id IN ({placeholders}){extra}", tuple(clean)
                 )
-                conn.execute(f"DELETE FROM account_logs WHERE account_id IN ({placeholders})", tuple(clean))
-            cur = conn.execute(
-                f"DELETE FROM child_accounts WHERE id IN ({placeholders}){extra}",
-                tuple(clean),
-            )
-            conn.commit()
-            if cur.rowcount:
-                clean_set = set(clean)
-                self._pending_logs = [item for item in self._pending_logs if item[0] not in clean_set]
+            self._pending_logs = [item for item in self._pending_logs if item[0] not in deleted_ids]
         changed = int(cur.rowcount or 0)
         if changed:
             self.notify_change()
@@ -1138,6 +1150,32 @@ class AccountDB:
                 d.pop(k, None)
         return d
 
+    def is_locally_deleted(self, email: str, workspace_id: str = "") -> bool:
+        """Whether an explicit local deletion blocks automatic account/seat writes."""
+        em = str(email or "").strip().casefold()
+        cid = seat_cred_id(em, workspace_id) if workspace_id else ""
+        return self._conn().execute(
+            "SELECT 1 FROM local_deletions WHERE email = ? AND seat_id IN ('', ?) LIMIT 1",
+            (em, cid),
+        ).fetchone() is not None
+
+    def clear_local_deletions(self, emails: list[str]) -> int:
+        """Allow restoration after a validated explicit import outside import_lines.
+
+        Automatic sync/migration must never call this method.
+        """
+        clean = {str(email or "").strip().casefold() for email in emails} - {""}
+        if not clean:
+            return 0
+        with self._write_lock, self._conn() as conn:
+            cur = conn.executemany(
+                "DELETE FROM local_deletions WHERE email = ?", [(email,) for email in clean]
+            )
+        changed = int(cur.rowcount or 0)
+        if changed:
+            self.notify_change()
+        return changed
+
     def upsert_seat_credential(
         self,
         email: str,
@@ -1147,6 +1185,7 @@ class AccountDB:
         notify: bool = True,
         **fields: Any,
     ) -> str:
+        """Store a seat, or return an empty ID when an explicit deletion blocks it."""
         em = str(email or "").strip().casefold()
         wid = str(workspace_id or "").strip()
         if not em or not wid:
@@ -1161,8 +1200,11 @@ class AccountDB:
         clean["account_id"] = aid
         clean["updated_at"] = now
 
-        with self._write_lock:
-            conn = self._conn()
+        with self._write_lock, self._conn() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if self.is_locally_deleted(em, wid):
+                return ""
             cur = conn.execute("SELECT id FROM seat_credentials WHERE id = ?", (cid,)).fetchone()
             if cur is None:
                 cols = ["id", "email", "workspace_id", "created_at"] + list(clean.keys())
@@ -1172,7 +1214,6 @@ class AccountDB:
             else:
                 assigns = ", ".join(f"{k} = ?" for k in clean.keys())
                 conn.execute(f"UPDATE seat_credentials SET {assigns} WHERE id = ?", list(clean.values()) + [cid])
-            conn.commit()
         if notify:
             self.notify_change()
         return cid
@@ -1286,11 +1327,14 @@ class AccountDB:
         clean = [str(i).strip() for i in cred_ids if str(i).strip()]
         if not clean:
             return 0
-        with self._write_lock:
-            conn = self._conn()
+        with self._write_lock, self._conn() as conn:
             qs = ",".join("?" for _ in clean)
+            conn.execute(
+                "INSERT OR REPLACE INTO local_deletions (email, seat_id, deleted_at) "
+                f"SELECT email, id, ? FROM seat_credentials WHERE id IN ({qs})",
+                (utc_now(), *clean),
+            )
             cur = conn.execute(f"DELETE FROM seat_credentials WHERE id IN ({qs})", tuple(clean))
-            conn.commit()
         changed = int(cur.rowcount or 0)
         if changed:
             self.notify_change()
@@ -1321,15 +1365,16 @@ class AccountDB:
         return {str(r["email"] or "").strip().casefold() for r in rows if r["email"]}
 
     def migrate_legacy_mothers_to_unified(self, accounts_cfg: dict[str, Any]) -> int:
-        """Idempotently merge legacy config/config.json Mother accounts into the unified account pool."""
+        """Merge legacy Mothers into the unified pool without undoing local deletions."""
         if not isinstance(accounts_cfg, dict) or not accounts_cfg:
             return 0
         from teamctl import jwtinfo
 
         now = utc_now()
         added = 0
-        with self._write_lock:
-            conn = self._conn()
+        with self._write_lock, self._conn() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             for prof_name, prof in accounts_cfg.items():
                 if not isinstance(prof, dict):
                     continue
@@ -1345,7 +1390,7 @@ class AccountDB:
                     or (snap_row["email"] if snap_row else "")
                     or ""
                 ).strip().casefold()
-                if not email or "@" not in email:
+                if not email or "@" not in email or self.is_locally_deleted(email):
                     continue
                 wid = str(
                     prof.get("account_id")
@@ -1390,7 +1435,7 @@ class AccountDB:
                         (str(prof_name), wid, now, str(cur["id"])),
                     )
                     added += 1
-                if wid:
+                if wid and not self.is_locally_deleted(email, wid):
                     cid = seat_cred_id(email, wid)
                     aid_link = str(cur["id"]) if cur is not None else account_id_for_email(email)
                     ex_seat = conn.execute("SELECT id FROM seat_credentials WHERE id = ?", (cid,)).fetchone()
@@ -1404,7 +1449,6 @@ class AccountDB:
                             (cid, aid_link, email, wid, str(prof_name), now, now),
                         )
                         added += 1
-            conn.commit()
         if added:
             self.notify_change()
         return added
