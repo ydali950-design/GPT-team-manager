@@ -86,7 +86,10 @@ def main() -> None:
     if args.debug:
         app.run(host=settings.host, port=settings.port, debug=True, threaded=True)
     else:
-        serve(app, host=settings.host, port=settings.port, threads=16, channel_timeout=120)
+        serve(
+            app, host=settings.host, port=settings.port, threads=16,
+            channel_timeout=120, channel_request_lookahead=1,
+        )
 
 
 if __name__ == "__main__":

@@ -36,6 +36,9 @@
     exportBundle: null,
     sse: null,
     reconnectTimer: null,
+    reconnectDelay: 1000,
+    fallbackTimer: null,
+    stateRequestId: 0,
   };
 
   const { esc, showToast, copyText, api, uiConfirm, uiPrompt } = window.TeamUI;
@@ -864,17 +867,24 @@
     }
   }
 
-  async function fetchState() {
-    const q = new URLSearchParams({
+  function stateQuery() {
+    return new URLSearchParams({
       filter: state.filter,
       search: state.search,
       workspace: state.workspaceFilter || "",
-    });
-    const data = await api(`/api/state?${q.toString()}`);
-    applyStatePayload(data);
+    }).toString();
   }
 
-  function connectSSE() {
+  async function fetchState() {
+    const query = stateQuery();
+    const requestId = ++state.stateRequestId;
+    const data = await api(`/api/state?${query}`);
+    if (requestId === state.stateRequestId && query === stateQuery()) {
+      applyStatePayload(data);
+    }
+  }
+
+  function connectSSE(retrying = false) {
     if (state.sse) {
       try {
         state.sse.close();
@@ -882,40 +892,47 @@
       state.sse = null;
     }
     clearTimeout(state.reconnectTimer);
+    if (!retrying) state.reconnectDelay = 1000;
     const badge = $("#sseBadge");
-    const q = new URLSearchParams({
-      filter: state.filter,
-      search: state.search,
-      workspace: state.workspaceFilter || "",
-    });
-    const es = new EventSource(`/api/events?${q.toString()}`);
+    const es = new EventSource(`/api/events?${stateQuery()}`);
     state.sse = es;
-    es.addEventListener("state", (ev) => {
+    const markConnected = () => {
+      state.reconnectDelay = 1000;
+      clearInterval(state.fallbackTimer);
+      state.fallbackTimer = null;
       if (badge) {
         badge.className = "pill ok";
         badge.innerHTML = `<span class="dot"></span>实时连接`;
       }
+    };
+    es.addEventListener("state", (ev) => {
+      if (state.sse !== es) return;
       try {
-        applyStatePayload(JSON.parse(ev.data));
+        const data = JSON.parse(ev.data);
+        ++state.stateRequestId;
+        applyStatePayload(data);
+        markConnected();
       } catch (_) {}
     });
     es.addEventListener("ping", () => {
-      if (badge) {
-        badge.className = "pill ok";
-        badge.innerHTML = `<span class="dot"></span>实时连接`;
-      }
+      if (state.sse === es) markConnected();
     });
     es.onerror = () => {
+      if (state.sse !== es) return;
       try {
         es.close();
       } catch (_) {}
-      state.reconnectTimer = setTimeout(() => {
-        if (badge && (!state.sse || state.sse.readyState !== 1)) {
-          badge.className = "pill warn";
-          badge.innerHTML = `<span class="dot"></span>重连中`;
-        }
-        connectSSE();
-      }, 600);
+      state.sse = null;
+      if (badge) {
+        badge.className = "pill warn";
+        badge.innerHTML = `<span class="dot"></span>重连中 · 定时刷新`;
+      }
+      fetchState().catch(() => {});
+      if (!state.fallbackTimer) {
+        state.fallbackTimer = setInterval(() => fetchState().catch(() => {}), 5000);
+      }
+      state.reconnectTimer = setTimeout(() => connectSSE(true), state.reconnectDelay);
+      state.reconnectDelay = Math.min(state.reconnectDelay * 2, 10000);
     };
   }
 

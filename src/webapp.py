@@ -73,7 +73,8 @@ from .team_bridge import (
 )
 
 _MAX_SSE_CLIENTS = 6
-_SSE_MAX_SECONDS = 45.0
+_SSE_POLL_SECONDS = 1.0
+_SSE_HEARTBEAT_SECONDS = 10.0
 
 
 def create_app(
@@ -377,31 +378,51 @@ def create_app(
                 return jsonify({"ok": False, "error": "Too many SSE subscribers"}), 429
             sse_active["count"] += 1
 
+        # Waitress exposes this when channel_request_lookahead is enabled.
+        is_disconnected = request.environ.get("waitress.client_disconnected", lambda: False)
+        released = False
+
+        def release_slot():
+            nonlocal released
+            with sse_lock:
+                if not released:
+                    sse_active["count"] -= 1
+                    released = True
+
         def _gen():
-            deadline = time.monotonic() + _SSE_MAX_SECONDS
             try:
                 ver = store.version()
                 payload = _build_state_json_str(flt, search, ws)
+                last_sent = time.monotonic()
                 yield f"event: state\ndata: {payload}\n\n"
-                while time.monotonic() < deadline:
-                    new_ver = store.wait_for_change(ver, timeout=10.0)
+                while not is_disconnected():
+                    new_ver = store.wait_for_change(ver, timeout=_SSE_POLL_SECONDS)
+                    if is_disconnected():
+                        break
                     if new_ver != ver:
                         # Coalesce rapid concurrent worker bursts into 1 SSE frame
                         time.sleep(0.05)
-                        ver = store.version()
-                        payload = _build_state_json_str(flt, search, ws)
+                    ver = store.version()
+                    # Task progress can change without a database notification.
+                    updated = _build_state_json_str(flt, search, ws)
+                    if updated != payload:
+                        payload = updated
+                        last_sent = time.monotonic()
                         yield f"event: state\ndata: {payload}\n\n"
-                    else:
+                    elif time.monotonic() - last_sent >= _SSE_HEARTBEAT_SECONDS:
+                        last_sent = time.monotonic()
                         yield f"event: ping\ndata: {ver}\n\n"
             finally:
-                with sse_lock:
-                    sse_active["count"] = max(0, sse_active["count"] - 1)
+                release_slot()
 
-        return Response(
+        response = Response(
             stream_with_context(_gen()),
             mimetype="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+        # HEAD or an aborted response may never start the generator.
+        response.call_on_close(release_slot)
+        return response
 
     # ==================== PROTECTED MOTHERS & WORKSPACES ====================
     @app.route("/api/mothers")
