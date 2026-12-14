@@ -8,6 +8,7 @@ import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
 from typing import Any
 
 try:
@@ -152,9 +153,26 @@ def create_app(
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         resp.headers.setdefault("Referrer-Policy", "same-origin")
+        if request.path.startswith("/api/") or request.path in ("/", "/login"):
+            resp.headers["Cache-Control"] = "no-store, private"
         return resp
     sse_lock = threading.Lock()
     sse_active = {"count": 0}
+    sync_lock = threading.Lock()
+
+    def _exclusive_sync(fn):
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            body = request.get_json(silent=True) or {}
+            if request.path == "/api/mothers/batch" and str(body.get("action") or "").strip().lower() != "sync":
+                return fn(*args, **kwargs)
+            if not sync_lock.acquire(blocking=False):
+                return jsonify({"ok": False, "error": "工作空间正在同步，请等待当前同步完成"}), 409
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                sync_lock.release()
+        return wrapped
 
     def _is_api_token_valid() -> bool:
         configured = settings.get("API_TOKEN", "").strip()
@@ -445,6 +463,7 @@ def create_app(
         return jsonify({"ok": True, "meta": meta, "mothers": mothers, "workspaces": workspaces, "workspace_stats": ws_stats})
 
     @app.route("/api/mothers/sync", methods=["POST"])
+    @_exclusive_sync
     def api_mothers_sync():
         body = request.get_json(silent=True) or {}
         target = str(body.get("profile") or "").strip()
@@ -467,13 +486,13 @@ def create_app(
         if len(targets) <= 1:
             for prof in targets:
                 try:
-                    sync_mother_snapshot(prof, settings, store, router=runner.proxy_router)
+                    sync_mother_snapshot(prof, settings, store, router=runner.proxy_router, _relogin_on_401=False)
                 except Exception as exc:
                     errors.append(f"{prof}: {exc}")
         else:
             def _sync_one(prof_name: str) -> str | None:
                 try:
-                    sync_mother_snapshot(prof_name, settings, store, router=runner.proxy_router)
+                    sync_mother_snapshot(prof_name, settings, store, router=runner.proxy_router, _relogin_on_401=False)
                     return None
                 except Exception as exc:
                     return f"{prof_name}: {exc}"
@@ -600,10 +619,17 @@ def create_app(
         protected = bool(body.get("protected", False))
         enabled = bool(body.get("enabled", True))
         res = import_mothers_text(text, settings, protected=protected, enabled=enabled)
+        imported = res.get("profiles") or []
+        cfg = (team_config.load_all() or {}).get("accounts") or {}
+        store.clear_local_deletions([
+            str(cfg[p].get("email") or jwtinfo.decode(str(cfg[p].get("authorization") or "")).get("email") or "")
+            for p in imported if p in cfg
+        ])
         store.notify_change()
         return jsonify(_with_mothers_payload({"ok": True, **res}))
 
     @app.route("/api/mothers/batch", methods=["POST"])
+    @_exclusive_sync
     def api_mothers_batch():
         body = request.get_json(silent=True) or {}
         action = str(body.get("action") or "").strip().lower()
@@ -630,7 +656,7 @@ def create_app(
         def _worker(prof: str) -> str | None:
             try:
                 if action == "sync":
-                    sync_mother_snapshot(prof, settings, store, router=runner.proxy_router)
+                    sync_mother_snapshot(prof, settings, store, router=runner.proxy_router, _relogin_on_401=False)
                 elif action in {"refresh", "login", "login_or_refresh"}:
                     refresh_or_login_mother(prof, settings, store, router=runner.proxy_router)
                 elif action == "promote_all":

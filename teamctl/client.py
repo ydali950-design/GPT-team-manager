@@ -67,7 +67,8 @@ class Client:
         self.verbose = verbose or bool(self.profile.get("verbose"))
         self.dry_run = dry_run
         self.timeout = float(self.profile.get("timeout") or 40)
-        self.retries = int(self.profile.get("retries") or 3)
+        retry_value = self.profile.get("retries", 3)
+        self.retries = max(0, int(3 if retry_value in (None, "") else retry_value))
         self.delay = float(self.profile.get("qps_delay") or 0)
         self._last_call = 0.0
         self.heal = bool(self.profile.get("auto_heal", True))
@@ -219,7 +220,9 @@ class Client:
         last_exc: Exception | None = None
         tried_proxies: set[str] = set()
         resp = None
-        for attempt in range(self.retries + 1):
+        attempt = -1
+        while attempt < self.retries:
+            attempt += 1
             self._throttle()
             self._last_call = time.time()
             proxy = self.router.pick(self.proxy_pool, exclude=tried_proxies) if self.proxy_pool else ""
@@ -250,11 +253,12 @@ class Client:
             ms = int((time.monotonic() - t0) * 1000)
             self._log(
                 f"{datetime.now():%F %T}\t{resp.status_code}\t{method} {url}{via}\t"
-                f"{self._redact(resp.text[:400])}"
+                f"{self._redact(resp.text[:400])}\t{ms}ms"
             )
             if resp.status_code == 401 and self.heal and not getattr(self, "_healed", False):
                 if self._try_heal():
                     headers = self._headers(path, route, extra_headers)
+                    attempt -= 1  # One replay with the renewed token, independent of network retries.
                     continue
             cf_mit = str(resp.headers.get("cf-mitigated") or "").lower()
             is_cf_403 = resp.status_code == 403 and (

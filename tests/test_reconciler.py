@@ -558,6 +558,7 @@ class ReconcilerTests(unittest.TestCase):
             fake_api.revoke_invite.assert_called_once_with(email="child@example.com")
 
             fake_api.revoke_invite.reset_mock()
+            fake_api.invites.side_effect = [fake_api.invites.return_value, []]
             res = mother_clear_pending_invites("m1", self.settings)
             self.assertEqual(res["revoked"], 2)
             self.assertEqual(fake_api.revoke_invite.call_count, 2)

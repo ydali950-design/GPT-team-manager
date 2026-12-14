@@ -1,9 +1,11 @@
 """Regression tests for persistent SSE and status changes outside SQLite."""
 import json
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -112,6 +114,38 @@ def test_disconnected_stream_releases_subscriber_slot(realtime):
 
 def test_stream_still_requires_authentication(realtime):
     assert realtime.app.test_client().get("/api/events").status_code == 401
+
+
+def test_management_responses_are_not_cacheable(realtime):
+    for client in (realtime.client, realtime.app.test_client()):
+        response = client.get("/api/state")
+        assert response.headers["Cache-Control"] == "no-store, private"
+
+
+def test_duplicate_sync_rejected_and_lock_released_after_failure(realtime):
+    started = threading.Event()
+    release = threading.Event()
+    def sync(*args, **kwargs):
+        assert kwargs["_relogin_on_401"] is False
+        started.set()
+        assert release.wait(3)
+        raise RuntimeError("upstream unavailable")
+    def request_sync():
+        client = realtime.app.test_client()
+        client.post("/login", json={"password": "test-password"})
+        return client.post("/api/mothers/sync", json={"profile": "main"})
+    with patch.object(webapp, "sync_mother_snapshot", side_effect=sync):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(request_sync)
+            try:
+                assert started.wait(3)
+                for action in ("sync", "SYNC", " sync "):
+                    duplicate = realtime.client.post("/api/mothers/batch", json={"action": action, "profiles": ["main"]})
+                    assert duplicate.status_code == 409
+            finally:
+                release.set()
+            assert "upstream unavailable" in first.result().get_json()["errors"][0]
+        assert request_sync().status_code == 200
 
 
 def test_head_requests_do_not_leak_subscriber_slots(realtime):

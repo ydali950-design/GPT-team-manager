@@ -123,11 +123,15 @@ class TeamAPI:
                 route="/backend-api/subscriptions",
             ) or {}
         except ApiError as exc:
+            if exc.status == 401:
+                raise
             sub = {"_error": exc.status, "_body": str(exc.body)[:200]}
         counts: dict = {}
         try:
             counts = self.c.get(self._p("seat_counts"), route=self._r("seat_counts")) or {}
         except ApiError as exc:
+            if exc.status == 401:
+                raise
             counts = {"_error": exc.status}
         caps = sub.get("seat_capacity") or []
         by_type = {
@@ -226,15 +230,11 @@ class TeamAPI:
     def revoke_invite(self, email: str = "", invite_id: str = "") -> Any:
         """撤销待接受邀请。真实接口是 DELETE 集合端点 + {"email_address": ...}。"""
         if email:
-            try:
-                return self.c.delete(
-                    self._p("invite_revoke"),
-                    json_body={"email_address": email.lower()},
-                    route=self._r("invite_revoke"),
-                )
-            except ApiError as exc:
-                if exc.status not in (404, 405, 422) or not invite_id:
-                    raise
+            return self.c.delete(
+                self._p("invite_revoke"),
+                json_body={"email_address": email.lower()},
+                route=self._r("invite_revoke"),
+            )
         if invite_id:  # 老版本兜底
             return self.c.delete(
                 self._p("invite_delete_legacy", invite_id=invite_id),
@@ -289,7 +289,7 @@ class TeamAPI:
         deadline = time.time() + timeout
         email = email.lower()
         while time.time() < deadline:
-            if not any(i["email"] == email for i in self.invites()):
+            if not any(i["email"] == email and i.get("status", "pending") == "pending" for i in self.invites()):
                 return True
             time.sleep(max(1.0, self.settle / 2))
         return False

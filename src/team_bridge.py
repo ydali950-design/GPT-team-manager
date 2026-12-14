@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Mapping
@@ -25,6 +26,58 @@ CHATGPT_BASE = "https://chatgpt.com/backend-api"
 
 _CFFI_LOCAL = threading.local()
 _ORIG_CFFI_SESSION_TYPE = cffi_requests.Session
+_WORKSPACE_LOCK_GUARD = threading.Lock()
+_WORKSPACE_LOCKS: dict[tuple[str, str], Any] = {}
+
+
+def _workspace_operation_lock(settings: Settings, profile: Mapping[str, Any]):
+    key = (str(settings.project_root.resolve()), str(profile.get("account_id") or profile.get("name") or ""))
+    with _WORKSPACE_LOCK_GUARD:
+        return _WORKSPACE_LOCKS.setdefault(key, threading.RLock())
+
+
+def _pending_invites(invites: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [inv for inv in invites if inv.get("status", "pending") == "pending"]
+
+
+def _read_workspace_snapshot(client: Client, router: ProxyHealthRouter | None):
+    """Read independent resources concurrently, each with its own HTTP session."""
+    def read_resource(method: str):
+        reader = Client(profile=dict(client.profile), router=router)
+        reader.timeout = min(client.timeout, 12.0)
+        reader.retries = min(client.retries, 1)
+        # Refresh at most once on the owning client, not in three concurrent sessions.
+        reader.heal = False
+        try:
+            result = getattr(TeamAPI(reader), method)()
+            if method == "seat_report" and result.get("_sub_error") and result.get("entitled") is None and result.get("maximum_seats") is None:
+                raise ProtocolError("席位信息读取失败，已保留上次容量", code="workspace_seats_unavailable", status=result["_sub_error"], retryable=True)
+            return result
+        finally:
+            reader.session.close()
+
+    def read_all():
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            tasks = [pool.submit(read_resource, method) for method in ("seat_report", "members", "invites")]
+            return tuple(task.result() for task in tasks)
+
+    try:
+        return read_all()
+    except ApiError as exc:
+        if exc.status == 401 and client.heal and not getattr(client, "_healed", False) and client._try_heal():
+            return read_all()
+        raise
+
+
+def _save_workspace_snapshot(db: AccountDB, snap: dict[str, Any]) -> None:
+    # Membership and invitations belong to the workspace, while auth health belongs to an entry.
+    shared = {key: snap[key] for key in (
+        "members", "invites", "seats_used", "seats_entitled", "pending_invites", "plan_type", "synced_at"
+    )}
+    for old in db.list_mother_snapshots():
+        if old["account_id"] == snap["account_id"] and old["profile"] != snap["profile"]:
+            db.upsert_mother_snapshot({**old, **shared})
+    db.upsert_mother_snapshot(snap)
 
 
 def _get_pooled_cffi_session():
@@ -687,19 +740,30 @@ def sync_mother_snapshot(
     _relogin_on_401: bool = True,
 ) -> dict[str, Any]:
     prof = _require_mother_profile(profile_name, settings)
+    with _workspace_operation_lock(settings, prof):
+        return _sync_mother_snapshot(profile_name, settings, db, router=router, _relogin_on_401=_relogin_on_401)
+
+
+def _sync_mother_snapshot(
+    profile_name: str,
+    settings: Settings,
+    db: AccountDB,
+    *,
+    router: ProxyHealthRouter | None = None,
+    _relogin_on_401: bool = True,
+) -> dict[str, Any]:
+    prof = _require_mother_profile(profile_name, settings)
     if not str(prof.get("authorization") or "").strip() and not str(prof.get("session_token") or "").strip():
         raise ProtocolError(f"母号 {profile_name} 缺少凭证 (authorization / session_token)", code="mother_no_token")
 
     orig_auth = str(prof.get("authorization") or "")
     orig_sess = str(prof.get("session_token") or "")
     client = Client(profile=prof, router=router)
-    api = TeamAPI(client)
     try:
-        tok = jwtinfo.decode(str(client.profile.get("authorization") or ""))
         acc_id = str(client.account_id or prof.get("account_id") or "")
-        seats = api.seat_report()
-        members = api.members()
-        invites = api.invites()
+        seats, members, invites = _read_workspace_snapshot(client, router)
+        invites = _pending_invites(invites)
+        tok = jwtinfo.decode(str(client.profile.get("authorization") or ""))
 
         # Persist auto-healed authorization / session_token back to config.json if updated during API calls
         new_auth = str(client.profile.get("authorization") or "")
@@ -711,7 +775,7 @@ def sync_mother_snapshot(
                     stored["authorization"] = new_auth
                 if new_sess:
                     stored["session_token"] = new_sess
-                team_config.save_profile(stored, profile_name)
+                team_config.save_profile(stored, set_active=False)
             except Exception:
                 pass
         email = str(client.profile.get("email") or tok.get("email") or "")
@@ -761,7 +825,7 @@ def sync_mother_snapshot(
             "last_error": "",
             "synced_at": utc_now(),
         }
-        db.upsert_mother_snapshot(snap)
+        _save_workspace_snapshot(db, snap)
         return snap
     except Exception as exc:
         if (
@@ -775,6 +839,7 @@ def sync_mother_snapshot(
             return refresh_or_login_mother(
                 profile_name, settings, db, router=router, force_login=True
             )
+        previous = next((s for s in db.list_mother_snapshots() if s["profile"] == profile_name), {})
         err_snap = {
             "profile": profile_name,
             "email": str(prof.get("email") or ""),
@@ -783,14 +848,14 @@ def sync_mother_snapshot(
             "enabled": bool(prof.get("enabled", True)),
             "role": "",
             "plan_type": "team",
-            "seats_used": 0,
-            "seats_entitled": 0,
-            "pending_invites": 0,
+            "seats_used": previous.get("seats_used", 0),
+            "seats_entitled": previous.get("seats_entitled", 0),
+            "pending_invites": previous.get("pending_invites", 0),
             "token_status": "error",
-            "members": [],
-            "invites": [],
+            "members": previous.get("members", []),
+            "invites": previous.get("invites", []),
             "last_error": str(exc)[:300],
-            "synced_at": utc_now(),
+            "synced_at": previous.get("synced_at") or utc_now(),
         }
         db.upsert_mother_snapshot(err_snap)
         raise
@@ -804,7 +869,7 @@ def sync_mother_snapshot(
 def _mother_health_rank(m: Mapping[str, Any], snap: Mapping[str, Any] | None = None) -> tuple[int]:
     """Lower rank means healthier Mother candidate for Workspace operations (stable order on ties)."""
     s = snap or {}
-    tok_err = (s.get("token_status") == "error") or bool(m.get("token_expired"))
+    tok_err = (s.get("token_status") in ("error", "expired")) or bool(m.get("token_expired"))
     has_tok = bool(m.get("has_token", bool(str(m.get("authorization") or "").strip())))
     if not has_tok:
         tier = 3
@@ -850,7 +915,9 @@ def build_workspaces_summary(
         is_unassigned = not wid
         ranked = sorted(items, key=lambda x: (0 if x.get("enabled", True) else 1, *_mother_health_rank(x, x)))
         # Freshest synced healthy snapshot inside the workspace supplies authoritative seat/member counts
-        with_sync = [x for x in ranked if x.get("synced_at")]
+        with_sync = [x for x in ranked if x.get("synced_at") and x.get("token_status") not in ("error", "expired")]
+        if not with_sync:
+            with_sync = [x for x in ranked if x.get("synced_at")]
         rep = max(with_sync, key=lambda x: str(x.get("synced_at") or "")) if with_sync else ranked[0]
 
         used = int(rep.get("seats_used") or 0)
@@ -906,7 +973,7 @@ def build_workspaces_summary(
                 "member_count": len(members),
                 "non_owner_count": non_owners,
                 "synced_at": str(rep.get("synced_at") or ""),
-                "primary_profile": str(rep.get("profile") or ""),
+                "primary_profile": str(ranked[0].get("profile") or ""),
                 "profiles": [str(x.get("profile") or "") for x in items],
                 "mothers": items,
                 "mother_count": len(items),
@@ -1127,13 +1194,6 @@ def ensure_child_joined_as_owner(
 
         if not member:
             inv = api.find_invite(email)
-            if not inv:
-                _stage("母号发邀请")
-                emit(f"母号 {mother_profile} ({workspace_id[:8]}…) 发送邀请给 {email}")
-                api.invite([email], role="standard-user")
-            else:
-                emit(f"母号 {mother_profile} 已有待接受邀请: {email}")
-
             # Ensure fresh child bearer access_token (prefer web_access_token so invite accept skips SMS)
             _stage("准备子号Token")
             child_access = str(child.get("web_access_token") or child.get("access_token") or "").strip()
@@ -1162,45 +1222,48 @@ def ensure_child_joined_as_owner(
 
             if not child_access or _is_jwt_expired(child_access):
                 child_access = _obtain_fresh_child_access()
+            if not child_access:
+                raise ProtocolError("子号登录未返回有效 access_token，尚未发送邀请", code="child_no_token")
+
+            # Do not reserve a seat until the child is able to accept the invitation.
+            if not inv:
+                _stage("母号发邀请")
+                emit(f"母号 {mother_profile} ({workspace_id[:8]}…) 发送邀请给 {email}")
+                api.invite([email], role="standard-user")
+            else:
+                emit(f"母号 {mother_profile} 已有待接受邀请: {email}")
 
             _stage("子号接邀请")
             emit(f"子号正在接受母号 {mother_profile} 的 Team 邀请...")
             try:
-                accept_team_invite_as_child(workspace_id=workspace_id, access_token=child_access, proxy=proxy)
-            except ProtocolError as exc:
-                if exc.status == 401:
+                try:
+                    accept_team_invite_as_child(workspace_id=workspace_id, access_token=child_access, proxy=proxy)
+                except ProtocolError as exc:
+                    if exc.status != 401:
+                        raise
                     emit("子号 access_token 已过期 (401)，自动续期后重试接邀请...")
                     child_access = _obtain_fresh_child_access()
-                    try:
-                        accept_team_invite_as_child(workspace_id=workspace_id, access_token=child_access, proxy=proxy)
-                    except ProtocolError as retry_exc:
-                        try:
-                            api.revoke_invite(email=email)
-                            emit(f"子号接受邀请失败，已自动撤回待接邀请防止占坑: {email}")
-                        except Exception:
-                            pass
-                        if "workspace_paid_seat_capacity_exhausted" in str(retry_exc):
-                            raise ProtocolError(
-                                f"空间 [{workspace_id[:8]}] 付费席位已满，已自动撤回邀请",
-                                code="workspace_seat_full",
-                                status=retry_exc.status,
-                                retryable=False,
-                            ) from retry_exc
-                        raise
-                else:
+                    accept_team_invite_as_child(workspace_id=workspace_id, access_token=child_access, proxy=proxy)
+            except Exception as exc:
+                cleanup = "待接邀请撤回失败，请使用清理待接邀请重试"
+                try:
                     try:
                         api.revoke_invite(email=email)
-                        emit(f"子号接受邀请失败，已自动撤回待接邀请防止占坑: {email}")
-                    except Exception:
-                        pass
-                    if "workspace_paid_seat_capacity_exhausted" in str(exc):
-                        raise ProtocolError(
-                            f"空间 [{workspace_id[:8]}] 付费席位已满，已自动撤回邀请",
-                            code="workspace_seat_full",
-                            status=exc.status,
-                            retryable=False,
-                        ) from exc
-                    raise
+                    except ApiError as revoke_exc:
+                        if revoke_exc.status != 404:
+                            raise
+                    cleanup = "已确认撤回待接邀请" if api.wait_invite_gone(email) else "撤回已提交，上游仍待确认"
+                except Exception as cleanup_exc:
+                    emit(f"{cleanup}: {cleanup_exc}")
+                emit(f"子号接受邀请失败，{cleanup}: {email}")
+                if "workspace_paid_seat_capacity_exhausted" in str(exc):
+                    raise ProtocolError(
+                        f"空间 [{workspace_id[:8]}] 付费席位已满；{cleanup}",
+                        code="workspace_seat_full",
+                        status=getattr(exc, "status", None),
+                        retryable=False,
+                    ) from exc
+                raise
 
             for attempt in range(6):
                 member = api.find_member(email)
@@ -1505,14 +1568,30 @@ def mother_clear_pending_invites(
 ) -> dict[str, Any]:
     """Revoke pending Team invites on Mother's workspace to reclaim blocked seats."""
     prof = _require_mother_profile(profile_name, settings)
+    with _workspace_operation_lock(settings, prof):
+        return _clear_pending_invites(profile_name, settings, router=router, db=db, emails=emails)
+
+
+def _clear_pending_invites(
+    profile_name: str,
+    settings: Settings,
+    *,
+    router: ProxyHealthRouter | None = None,
+    db: AccountDB | None = None,
+    emails: list[str] | None = None,
+) -> dict[str, Any]:
+    prof = _require_mother_profile(profile_name, settings)
     client = Client(profile=prof, router=router)
+    client.timeout = min(client.timeout, 12.0)
+    client.retries = min(client.retries, 1)
     api = TeamAPI(client)
     wid = str(client.account_id or prof.get("account_id") or "").strip()
     filter_set = {str(e).strip().casefold() for e in (emails or []) if str(e).strip()}
+    submitted: list[tuple[str, str]] = []
     revoked: list[str] = []
     errors: list[str] = []
     try:
-        invites = api.invites()
+        invites = _pending_invites(api.invites())
         for inv in invites:
             em = str(inv.get("email") or "").strip().casefold()
             inv_id = str(inv.get("id") or "").strip()
@@ -1521,15 +1600,47 @@ def mother_clear_pending_invites(
             if filter_set and em not in filter_set:
                 continue
             try:
-                api.revoke_invite(email=em, invite_id=inv_id)
-                revoked.append(em or inv_id)
+                result = api.revoke_invite(email=em, invite_id=inv_id)
+                if isinstance(result, dict) and result.get("success") is False:
+                    errors.append(f"{em or inv_id}: 上游未接受撤销请求")
+                    continue
+                submitted.append((em, inv_id))
+            except ApiError as exc:
+                if exc.status == 404:
+                    # Another operation may have removed it. Verify instead of calling the unsupported ID route.
+                    submitted.append((em, inv_id))
+                else:
+                    errors.append(f"{em or inv_id}: {exc}")
             except Exception as exc:
                 errors.append(f"{em or inv_id}: {exc}")
-        if db is not None and revoked:
-            try:
+
+        remaining = invites
+        if submitted:
+            deadline = time.monotonic() + 12.0
+            waiting = list(submitted)
+            while True:
+                try:
+                    remaining = _pending_invites(api.invites())
+                except Exception as exc:
+                    errors.append(f"撤销结果查询失败，已保留最后确认状态: {exc}")
+                    break
+                def still_pending(item):
+                    em, inv_id = item
+                    return any((em and inv.get("email") == em) or (inv_id and inv.get("id") == inv_id) for inv in remaining)
+                waiting = [item for item in submitted if still_pending(item)]
+                if not waiting or time.monotonic() >= deadline:
+                    break
+                time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+            revoked = [em or inv_id for em, inv_id in submitted if (em, inv_id) not in waiting]
+            errors.extend(f"{em or inv_id}: 上游仍显示待接受邀请，撤销尚未确认，请稍后同步" for em, inv_id in waiting)
+
+        if db is not None:
+            # Update every entry for this workspace, including when it was already empty upstream.
+            snapshots = [s for s in db.list_mother_snapshots() if s["account_id"] == wid]
+            if not snapshots:
                 sync_mother_snapshot(profile_name, settings, db, router=router, _relogin_on_401=False)
-            except Exception:
-                pass
+            for snap in snapshots:
+                db.upsert_mother_snapshot({**snap, "invites": remaining, "pending_invites": len(remaining)})
         return {
             "ok": len(errors) == 0,
             "profile": profile_name,
@@ -1537,6 +1648,7 @@ def mother_clear_pending_invites(
             "revoked": len(revoked),
             "revoked_emails": revoked,
             "total": len(invites),
+            "pending_invites": len(remaining),
             "errors": errors[:20],
         }
     except ApiError as exc:
