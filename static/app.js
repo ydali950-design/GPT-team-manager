@@ -39,6 +39,7 @@
     reconnectDelay: 1000,
     fallbackTimer: null,
     stateRequestId: 0,
+    mothersSyncing: false,
   };
 
   const { esc, showToast, copyText, api, uiConfirm, uiPrompt } = window.TeamUI;
@@ -69,6 +70,50 @@
     if (pct <= 15) return "low";
     if (pct <= 45) return "mid";
     return "";
+  }
+
+  function updateMotherSyncButtons() {
+    for (const btn of $$('#btnSyncMothers, [data-m-act="sync"], [data-mrow-act="sync"], [data-mbatch="sync"]')) {
+      if (state.mothersSyncing) {
+        if (btn.dataset.syncLabel === undefined) {
+          btn.dataset.syncLabel = btn.textContent;
+          btn.dataset.syncDisabled = btn.disabled ? "1" : "0";
+        }
+        btn.disabled = true;
+        btn.textContent = "同步中...";
+      } else if (btn.dataset.syncLabel !== undefined) {
+        btn.textContent = btn.dataset.syncLabel;
+        btn.disabled = btn.dataset.syncDisabled === "1";
+        delete btn.dataset.syncLabel;
+        delete btn.dataset.syncDisabled;
+      }
+    }
+  }
+
+  async function syncMothers(body, successMessage, url = "/api/mothers/sync") {
+    if (state.mothersSyncing) return;
+    state.mothersSyncing = true;
+    updateMotherSyncButtons();
+    showToast("正在同步工作空间席位...");
+    try {
+      let syncError = null;
+      try {
+        await api(url, { method: "POST", body });
+      } catch (err) {
+        syncError = err;
+      }
+      try {
+        // Partial failures can still update some spaces. Always read fresh state.
+        await fetchState();
+      } catch (err) {
+        showToast([syncError?.message, `状态刷新失败: ${err.message}`].filter(Boolean).join("; "), "err");
+        return;
+      }
+      showToast(syncError ? syncError.message : successMessage, syncError ? "err" : "ok");
+    } finally {
+      state.mothersSyncing = false;
+      updateMotherSyncButtons();
+    }
   }
 
   function syncMotherSelectOptions() {
@@ -164,6 +209,7 @@
         </div>`;
       })
       .join("");
+    updateMotherSyncButtons();
   }
 
   function renderStats() {
@@ -707,6 +753,7 @@
           })
           .join("");
       }
+      updateMotherSyncButtons();
       return;
     }
 
@@ -723,6 +770,7 @@
       return;
     }
     tbody.innerHTML = renderMotherRowsHtml(filtered, false);
+    updateMotherSyncButtons();
   }
 
   function renderAutoManage() {
@@ -1313,23 +1361,7 @@
 
     // Mothers / Workspaces sync & buttons
     $("#btnSyncMothers")?.addEventListener("click", async () => {
-      try {
-        showToast("正在按工作空间同步全部席位...");
-        const res = await api("/api/mothers/sync", { method: "POST", body: { dedup_workspaces: true } });
-        applyStatePayload({
-          ...state,
-          mothers: res.mothers,
-          workspaces: res.workspaces || state.workspaces,
-          workspace_stats: res.workspace_stats || state.workspaceStats,
-        });
-        if (res.errors && res.errors.length) {
-          showToast(`部分空间同步失败: ${res.errors.join("; ")}`, "err");
-        } else {
-          showToast("全部工作空间席位已同步");
-        }
-      } catch (e) {
-        showToast(e.message, "err");
-      }
+      await syncMothers({ dedup_workspaces: true }, "全部工作空间席位已同步");
     });
 
     function openEmptyMotherModal() {
@@ -1402,9 +1434,7 @@
 
     async function handleMotherRowAction(act, prof) {
       if (act === "sync") {
-        await api("/api/mothers/sync", { method: "POST", body: { profile: prof } });
-        showToast(`母号 ${prof} 席位已同步`);
-        await fetchState();
+        await syncMothers({ profile: prof }, `母号 ${prof} 席位已同步`);
       } else if (act === "promote-all") {
         const r = await api(`/api/mothers/${encodeURIComponent(prof)}/promote-all`, { method: "POST" });
         showToast(`母号 ${prof} 已全员升为 Owner (本次提升 ${r.promoted || 0} 人)`);
@@ -1584,6 +1614,10 @@
         ) {
           return;
         }
+        if (action === "sync") {
+          await syncMothers({ action, profiles: target }, `母号批量同步完成 (${target.length})`, "/api/mothers/batch");
+          return;
+        }
         try {
           showToast(`正在批量执行母号操作 (${action}, ${target.length} 个)...`);
           const res = await api("/api/mothers/batch", {
@@ -1686,22 +1720,43 @@
     });
 
     $("#btnModalClearInvites")?.addEventListener("click", async (e) => {
-      if (!state.currentMotherProfile) return;
-      if (!(await uiConfirm("确认撤销该工作空间内所有待接受邀请（Pending Invites）以释放空余席位？", "清理待接邀请", true))) return;
+      const profile = state.currentMotherProfile;
       const btn = e.currentTarget;
+      if (!profile || btn.disabled) return;
+      const label = btn.textContent;
       btn.disabled = true;
       try {
-        const r = await api(`/api/mothers/${encodeURIComponent(state.currentMotherProfile)}/clear-invites`, {
-          method: "POST",
-          body: {},
-        });
-        showToast(`已撤销 ${r.revoked || 0} 条待接邀请${r.errors?.length ? `（部分失败: ${r.errors[0]}）` : ""}`);
-        await fetchState();
-        openMotherMembers(state.currentMotherProfile);
-      } catch (err) {
-        showToast(err.message, "err");
+        if (!(await uiConfirm("确认撤销该工作空间内所有待接受邀请（Pending Invites）以释放空余席位？", "清理待接邀请", true))) return;
+        btn.textContent = "清理中...";
+        let result = null;
+        let clearError = null;
+        let refreshError = null;
+        try {
+          result = await api(`/api/mothers/${encodeURIComponent(profile)}/clear-invites`, {
+            method: "POST",
+            body: {},
+          });
+        } catch (err) {
+          clearError = err;
+          result = err.data;
+        }
+        try {
+          await fetchState();
+          if (state.currentMotherProfile === profile && !$("#motherMembersModal").hidden) {
+            openMotherMembers(profile);
+          }
+        } catch (err) {
+          refreshError = err;
+        }
+        const message = [
+          result?.revoked !== undefined ? `已撤销 ${result.revoked} 条待接邀请` : "",
+          clearError?.message,
+          refreshError ? `状态刷新失败: ${refreshError.message}` : "",
+        ].filter(Boolean).join("; ");
+        showToast(message, clearError || refreshError ? "err" : "ok");
       } finally {
         btn.disabled = false;
+        btn.textContent = label;
       }
     });
 

@@ -51,6 +51,7 @@
   async function api(url, opts = {}) {
     const init = {
       method: opts.method || "GET",
+      cache: "no-store",
       headers: { Accept: "application/json", ...(opts.headers || {}) },
     };
     if (opts.body !== undefined) {
@@ -70,7 +71,11 @@
       throw new Error(text.slice(0, 180) || `HTTP ${resp.status}`);
     }
     if (!resp.ok || data.ok === false) {
-      throw new Error(data.error || `请求失败 (${resp.status})`);
+      const details = Array.isArray(data.errors) ? data.errors.join("; ") : "";
+      const error = new Error([data.error, details].filter(Boolean).join("; ") || `请求失败 (${resp.status})`);
+      error.status = resp.status;
+      error.data = data;
+      throw error;
     }
     return data;
   }
