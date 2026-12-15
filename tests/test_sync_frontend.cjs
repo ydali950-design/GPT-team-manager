@@ -18,7 +18,8 @@ function button(label, attributes = {}) {
     textContent: label, disabled: false, dataset: {}, listeners: {},
     getAttribute(name) { return attributes[name] ?? null; },
     addEventListener(name, listener) { this.listeners[name] = listener; },
-    click() { return this.listeners.click({ currentTarget: this }); },
+    closest(selector) { return attributes[selector.slice(1, -1)] !== undefined ? this : null; },
+    click(target = this) { return this.listeners.click({ currentTarget: this, target, stopPropagation() {} }); },
   };
 }
 
@@ -28,9 +29,11 @@ function harness() {
   const batch = button("🔄 批量同步", { "data-mbatch": "sync" });
   const clear = button("🧹 清理待接邀请");
   const modal = { hidden: false };
+  const grid = button(""), groups = button("");
   const syncButtons = [all, batch];
   const elements = new Map([
     ["#btnSyncMothers", all], ["#btnModalClearInvites", clear], ["#motherMembersModal", modal],
+    ["#mothersGrid", grid], ["#workspacesGroupWrap", groups],
   ]);
   const state = {
     filter: "all", search: "", workspaceFilter: "", stateRequestId: 0, mothersSyncing: false,
@@ -39,6 +42,7 @@ function harness() {
   };
   const context = vm.createContext({
     window: { location: {} }, URLSearchParams, state,
+    document: { getElementById: (id) => elements.get(`#${id}`) || null },
     fetch: (url, init) => new Promise((resolve, reject) => pending.push({ url, init, resolve, reject })),
     $: (selector) => elements.get(selector) || null,
     $$: (selector) => selector === "[data-mbatch]" ? [batch] : syncButtons,
@@ -48,6 +52,7 @@ function harness() {
     applyStatePayload: (data) => { applied.push(data); Object.assign(state, data); },
     openMotherMembers: (profile) => opened.push({ profile, mothers: state.mothers }),
     syncMotherSelectOptions: () => {},
+    fmtTs: (ts) => ts || "-",
   });
   vm.runInContext(apiSource, context);
   context.api = context.window.TeamUI.api;
@@ -56,15 +61,23 @@ function harness() {
     section("  function updateMotherSyncButtons()", "  function syncMotherSelectOptions()"),
     section("  function stateQuery()", "  function connectSSE("),
     section("  function renderMothers()", "  function renderStats()"),
+    section("  function renderMotherRowsHtml(", "  function renderAutoManage()"),
     section("    // Mothers / Workspaces sync & buttons", "    function openEmptyMotherModal()"),
     section("    async function handleMotherRowAction(", '    $("#mothersGrid")?.addEventListener'),
+    section('    $("#mothersGrid")?.addEventListener', "    // Mother / Workspace view toggle"),
+    section('    $("#workspacesGroupWrap")?.addEventListener("click"', "    // Mother List filters"),
     section('    $$("[data-mbatch]").forEach', '    $("#mMembersTbody")?.addEventListener'),
     section('    $("#btnModalClearInvites")?.addEventListener', "    // Import child accounts"),
   ].join("\n"), context);
   const reply = (index, data, status = 200) => pending[index].resolve({
     status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(data),
   });
-  return { context, state, all, batch, clear, modal, syncButtons, elements, pending, reply, applied, toasts, opened };
+  return { context, state, all, batch, clear, modal, grid, groups, syncButtons, elements, pending, reply, applied, toasts, opened };
+}
+
+function renderedButtons(container) {
+  return Array.from(container.innerHTML.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g), ([, attrs, label]) =>
+    button(label, Object.fromEntries(Array.from(attrs.matchAll(/([\w-]+)="([^"]*)"/g), ([, name, value]) => [name, value]))));
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -204,6 +217,63 @@ test("selected batch sync only marks selected profiles and the batch control", a
   await tick();
   h.reply(1, { mothers: [] });
   await operation;
+});
+
+test("both workspace controls sync every entry in that space, including unseen entries", async (t) => {
+  for (const surface of ["grouped", "overview"]) {
+    await t.test(surface, async () => {
+      const h = harness();
+      const entries = Array.from({ length: 5 }, (_, i) => ({ profile: `entry-${i}`, account_id: "workspace-a", has_token: true }));
+      h.state.mothers = [...entries, { profile: "unrelated", account_id: "workspace-b" }];
+      h.state.workspaces = [
+        { account_id: "workspace-a", group_key: "workspace-a", primary_profile: "entry-0", profiles: entries.map(m => m.profile), mothers: entries },
+        { account_id: "workspace-b", group_key: "workspace-b", primary_profile: "unrelated", profiles: ["unrelated"], mothers: [h.state.mothers.at(-1)] },
+      ];
+      // The workspace action covers the whole space even when a search hides some rows.
+      h.context.filterMothersList = mothers => mothers.filter(m => m.profile !== "entry-4");
+      h.context.renderMotherList();
+      h.context.renderMothers();
+      const groupButtons = renderedButtons(h.groups), gridButtons = renderedButtons(h.grid);
+      const rowButtons = groupButtons.filter(b => b.textContent === "同步");
+      const groupButton = groupButtons.find(b => b.textContent === "🔄 同步空间" && b.getAttribute("data-m-prof") === "entry-0");
+      const gridButton = gridButtons.find(b => b.textContent === "🔄 同步" && b.getAttribute("data-m-prof") === "entry-0");
+      const unrelatedHeader = groupButtons.find(b => b.textContent === "🔄 同步空间" && b.getAttribute("data-m-prof") === "unrelated");
+      h.syncButtons.push(groupButton, gridButton, unrelatedHeader, ...rowButtons);
+      const operation = surface === "grouped" ? h.groups.click(groupButton) : h.grid.click(gridButton);
+      assert.equal(h.pending.length, 1);
+      assert.equal(h.pending[0].url, "/api/mothers/sync");
+      assert.deepEqual(JSON.parse(h.pending[0].init.body), { account_id: "workspace-a", dedup_workspaces: false });
+      assert.equal(groupButton.textContent, "同步中...");
+      assert.equal(gridButton.textContent, "同步中...");
+      for (const btn of rowButtons) assert.equal(btn.textContent, btn.getAttribute("data-m-prof") === "unrelated" ? "同步" : "同步中...");
+      assert.equal(unrelatedHeader.textContent, "🔄 同步空间");
+      assert.equal(h.all.textContent, "🔄 同步全部空间");
+      assert.equal(h.batch.textContent, "🔄 批量同步");
+      assert.match(h.toasts[0].message, /workspace-a.*全部/);
+      const redrawn = button("同步", { "data-mrow-act": "sync", "data-m-prof": "entry-4" });
+      h.syncButtons.push(redrawn);
+      h.context.updateMotherSyncButtons();
+      assert.equal(redrawn.textContent, "同步中...");
+      h.reply(0, { ok: true });
+      await tick();
+      h.reply(1, { mothers: entries.map(m => ({ ...m, synced_at: "new", token_status: "valid" })) });
+      await operation;
+      assert.equal(h.state.mothers.filter(m => m.synced_at).length, 5);
+      assert.equal(groupButton.textContent, "🔄 同步空间");
+      assert.equal(redrawn.textContent, "同步");
+      assert.equal(redrawn.disabled, false);
+    });
+  }
+});
+
+test("explicit empty workspace target cannot silently sync one entry or all spaces", async () => {
+  const h = harness();
+  for (const workspaceId of ["", "   "]) {
+    const operation = h.context.handleMotherRowAction("sync", "entry-a", workspaceId);
+    assert.equal(h.pending.length, 0);
+    await operation;
+  }
+  assert.equal(h.toasts.at(-1).type, "err");
 });
 
 test("missing single-sync profile never sends an unscoped request", async () => {

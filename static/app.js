@@ -75,7 +75,9 @@
 
   function updateMotherSyncButtons() {
     const request = state.motherSyncRequest;
-    const targets = request?.profiles || (request?.profile ? [request.profile] : null);
+    const targets = request?.account_id
+      ? ((state.workspaces || []).find((w) => w.account_id === request.account_id)?.profiles || [])
+      : request?.profiles || (request?.profile ? [request.profile] : null);
     for (const btn of $$('#btnSyncMothers, [data-m-act="sync"], [data-mrow-act="sync"], [data-mbatch="sync"]')) {
       if (state.mothersSyncing) {
         if (btn.dataset.syncLabel === undefined) {
@@ -84,6 +86,7 @@
         }
         btn.disabled = true;
         const isTarget = !targets || targets.includes(btn.getAttribute("data-m-prof"))
+          || (request?.account_id && btn.getAttribute("data-m-ws") === request.account_id)
           || (request?.profiles && btn.getAttribute("data-mbatch") === "sync");
         btn.textContent = isTarget ? "同步中..." : btn.dataset.syncLabel;
       } else if (btn.dataset.syncLabel !== undefined) {
@@ -100,7 +103,8 @@
     state.mothersSyncing = true;
     state.motherSyncRequest = body;
     updateMotherSyncButtons();
-    showToast(body.profile ? `正在同步 ${body.profile} 的空间席位...`
+    showToast(body.account_id ? `正在同步空间 ${body.account_id} 内的全部入口...`
+      : body.profile ? `正在同步 ${body.profile} 的空间席位...`
       : body.profiles ? `正在同步 ${body.profiles.length} 个指定入口的空间席位...`
       : "正在同步全部工作空间席位...");
     try {
@@ -210,7 +214,7 @@
           </div>
           <div class="seat-bar-wrap"><div class="seat-bar-fill" style="width:${pct}%"></div></div>
           <div class="ws-chip-actions">
-            ${w.primary_profile ? `<button class="btn xs cyan" data-m-act="sync" data-m-prof="${esc(w.primary_profile)}">🔄 同步</button>` : ""}
+            ${w.primary_profile ? `<button class="btn xs cyan" data-m-act="sync" data-m-prof="${esc(w.primary_profile)}" ${w.account_id ? `data-m-ws="${esc(w.account_id)}" title="同步此空间内全部账号的凭证与席位"` : ""}>🔄 同步</button>` : ""}
             ${w.primary_profile ? `<button class="btn xs" data-m-act="promote-all" data-m-prof="${esc(w.primary_profile)}">👑 升Owner</button>` : ""}
             ${w.primary_profile ? `<button class="btn xs" data-m-act="members" data-m-prof="${esc(w.primary_profile)}">👥 成员 (${w.member_count || 0})</button>` : ""}
             ${w.account_id ? `<button class="btn xs ghost" data-ws-alias-edit="${esc(w.account_id)}">✏ 备注</button>` : ""}
@@ -738,7 +742,7 @@
                 <div class="ws-group-right">
                   ${w.account_id ? `<button class="btn xs ghost" data-ws-alias-edit="${esc(w.account_id)}">✏ 空间备注</button>` : ""}
                   ${w.account_id ? `<button class="btn xs" data-ws-filter-btn="${esc(w.account_id)}">🔍 看此空间子号</button>` : ""}
-                  ${w.primary_profile ? `<button class="btn xs cyan" data-mrow-act="sync" data-m-prof="${esc(w.primary_profile)}">🔄 同步空间</button>` : ""}
+                  ${w.primary_profile ? `<button class="btn xs cyan" data-mrow-act="sync" data-m-prof="${esc(w.primary_profile)}" ${w.account_id ? `data-m-ws="${esc(w.account_id)}" title="同步此空间内全部账号的凭证与席位"` : ""}>🔄 同步空间</button>` : ""}
                   ${w.primary_profile ? `<button class="btn xs purple-btn" data-mrow-act="promote-all" data-m-prof="${esc(w.primary_profile)}">👑 全员升Owner</button>` : ""}
                   ${w.primary_profile ? `<button class="btn xs" data-mrow-act="members" data-m-prof="${esc(w.primary_profile)}">👥 成员 (${memCnt})</button>` : ""}
                 </div>
@@ -1441,8 +1445,13 @@
       }
     });
 
-    async function handleMotherRowAction(act, prof) {
+    async function handleMotherRowAction(act, prof, workspaceId = null) {
       if (act === "sync") {
+        if (workspaceId !== null) {
+          if (!workspaceId.trim()) return showToast("缺少工作空间，请刷新页面后重试", "err");
+          await syncMothers({ account_id: workspaceId, dedup_workspaces: false }, "此工作空间的全部入口已同步");
+          return;
+        }
         if (!prof || !prof.trim()) return showToast("缺少同步入口，请刷新页面后重试", "err");
         await syncMothers({ profile: prof }, `母号 ${prof} 席位已同步`);
       } else if (act === "promote-all") {
@@ -1491,7 +1500,7 @@
       if (btn) {
         e.stopPropagation();
         try {
-          await handleMotherRowAction(btn.getAttribute("data-m-act"), btn.getAttribute("data-m-prof"));
+          await handleMotherRowAction(btn.getAttribute("data-m-act"), btn.getAttribute("data-m-prof"), btn.getAttribute("data-m-ws"));
         } catch (err) {
           showToast(err.message, "err");
         }
@@ -1559,7 +1568,7 @@
       const btn = e.target.closest("[data-mrow-act]");
       if (!btn) return;
       try {
-        await handleMotherRowAction(btn.getAttribute("data-mrow-act"), btn.getAttribute("data-m-prof"));
+        await handleMotherRowAction(btn.getAttribute("data-mrow-act"), btn.getAttribute("data-m-prof"), btn.getAttribute("data-m-ws"));
       } catch (err) {
         showToast(err.message, "err");
       }

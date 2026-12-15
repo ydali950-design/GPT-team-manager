@@ -166,12 +166,14 @@ def test_head_requests_do_not_leak_subscriber_slots(realtime):
 @pytest.mark.parametrize("endpoint,body,expected", [
     ("/api/mothers/sync", {"profile": "entry-a"}, ["entry-a"]),
     ("/api/mothers/sync", {"account_id": "workspace-a"}, ["entry-a"]),
+    ("/api/mothers/sync", {"account_id": "workspace-a", "dedup_workspaces": False}, ["entry-a", "entry-a-peer"]),
     ("/api/mothers/batch", {"action": "sync", "profiles": ["entry-a"]}, ["entry-a"]),
     ("/api/mothers/sync", {"dedup_workspaces": True}, ["entry-a", "entry-b"]),
 ])
 def test_sync_requests_only_contact_the_requested_targets(realtime, endpoint, body, expected):
     entries = [
         {"profile": "entry-a", "account_id": "workspace-a", "enabled": True, "has_token": True},
+        {"profile": "entry-a-peer", "account_id": "workspace-a", "enabled": True, "has_token": True},
         {"profile": "entry-b", "account_id": "workspace-b", "enabled": True, "has_token": True},
     ]
     with patch.object(webapp, "list_configured_mothers", return_value=entries), patch.object(webapp, "sync_mother_snapshot") as sync:
@@ -187,4 +189,39 @@ def test_empty_explicit_sync_target_cannot_fall_back_to_sync_all(realtime, field
         response = realtime.client.post("/api/mothers/sync", json={field: value, "dedup_workspaces": True})
     assert response.status_code == 400
     assert response.get_json()["ok"] is False
+    sync.assert_not_called()
+
+
+def test_workspace_sync_creates_missing_entry_snapshots_and_reports_partial_errors(realtime):
+    entries = [
+        {"profile": f"entry-{i}", "account_id": "workspace-a", "enabled": True, "has_token": True}
+        for i in range(5)
+    ] + [{"profile": "unrelated", "account_id": "workspace-b", "enabled": True, "has_token": True}]
+    for entry in (entries[0], entries[1], entries[-1]):
+        realtime.db.upsert_mother_snapshot({**entry, "token_status": "valid", "synced_at": "old"})
+    unrelated_before = next(s for s in realtime.db.list_mother_snapshots() if s["profile"] == "unrelated")
+
+    def sync_entry(profile, settings, store, **kwargs):
+        entry = next(e for e in entries if e["profile"] == profile)
+        failed = profile == "entry-3"
+        store.upsert_mother_snapshot({**entry, "synced_at": "new", "token_status": "error" if failed else "valid", "last_error": "HTTP 401" if failed else ""})
+        if failed:
+            raise RuntimeError("HTTP 401")
+
+    with patch.object(webapp, "list_configured_mothers", return_value=entries), patch.object(webapp, "sync_mother_snapshot", side_effect=sync_entry) as sync:
+        response = realtime.client.post("/api/mothers/sync", json={"account_id": "workspace-a", "dedup_workspaces": False})
+    data = response.get_json()
+    assert response.status_code == 200 and data["ok"] is False
+    assert data["errors"] == ["entry-3: HTTP 401"]
+    assert sorted(call.args[0] for call in sync.call_args_list) == [f"entry-{i}" for i in range(5)]
+    rows = [m for m in data["mothers"] if m["account_id"] == "workspace-a"]
+    assert len(rows) == 5 and all(m["synced_at"] == "new" for m in rows)
+    assert [m["profile"] for m in rows if m["token_status"] == "error"] == ["entry-3"]
+    assert next(s for s in realtime.db.list_mother_snapshots() if s["profile"] == "unrelated") == unrelated_before
+
+
+def test_unknown_workspace_cannot_fall_back_to_sync_all(realtime):
+    with patch.object(webapp, "sync_mother_snapshot") as sync:
+        response = realtime.client.post("/api/mothers/sync", json={"account_id": "missing", "dedup_workspaces": False})
+    assert response.status_code == 404
     sync.assert_not_called()
