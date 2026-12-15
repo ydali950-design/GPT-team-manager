@@ -40,6 +40,7 @@
     fallbackTimer: null,
     stateRequestId: 0,
     mothersSyncing: false,
+    motherSyncRequest: null,
   };
 
   const { esc, showToast, copyText, api, uiConfirm, uiPrompt } = window.TeamUI;
@@ -73,6 +74,8 @@
   }
 
   function updateMotherSyncButtons() {
+    const request = state.motherSyncRequest;
+    const targets = request?.profiles || (request?.profile ? [request.profile] : null);
     for (const btn of $$('#btnSyncMothers, [data-m-act="sync"], [data-mrow-act="sync"], [data-mbatch="sync"]')) {
       if (state.mothersSyncing) {
         if (btn.dataset.syncLabel === undefined) {
@@ -80,7 +83,9 @@
           btn.dataset.syncDisabled = btn.disabled ? "1" : "0";
         }
         btn.disabled = true;
-        btn.textContent = "同步中...";
+        const isTarget = !targets || targets.includes(btn.getAttribute("data-m-prof"))
+          || (request?.profiles && btn.getAttribute("data-mbatch") === "sync");
+        btn.textContent = isTarget ? "同步中..." : btn.dataset.syncLabel;
       } else if (btn.dataset.syncLabel !== undefined) {
         btn.textContent = btn.dataset.syncLabel;
         btn.disabled = btn.dataset.syncDisabled === "1";
@@ -93,8 +98,11 @@
   async function syncMothers(body, successMessage, url = "/api/mothers/sync") {
     if (state.mothersSyncing) return;
     state.mothersSyncing = true;
+    state.motherSyncRequest = body;
     updateMotherSyncButtons();
-    showToast("正在同步工作空间席位...");
+    showToast(body.profile ? `正在同步 ${body.profile} 的空间席位...`
+      : body.profiles ? `正在同步 ${body.profiles.length} 个指定入口的空间席位...`
+      : "正在同步全部工作空间席位...");
     try {
       let syncError = null;
       try {
@@ -112,6 +120,7 @@
       showToast(syncError ? syncError.message : successMessage, syncError ? "err" : "ok");
     } finally {
       state.mothersSyncing = false;
+      state.motherSyncRequest = null;
       updateMotherSyncButtons();
     }
   }
@@ -1434,6 +1443,7 @@
 
     async function handleMotherRowAction(act, prof) {
       if (act === "sync") {
+        if (!prof || !prof.trim()) return showToast("缺少同步入口，请刷新页面后重试", "err");
         await syncMothers({ profile: prof }, `母号 ${prof} 席位已同步`);
       } else if (act === "promote-all") {
         const r = await api(`/api/mothers/${encodeURIComponent(prof)}/promote-all`, { method: "POST" });

@@ -468,6 +468,10 @@ def create_app(
         body = request.get_json(silent=True) or {}
         target = str(body.get("profile") or "").strip()
         target_ws = str(body.get("account_id") or "").strip()
+        if "profile" in body and not target:
+            return jsonify({"ok": False, "error": "同步入口 profile 不能为空"}), 400
+        if "account_id" in body and not target_ws and not target:
+            return jsonify({"ok": False, "error": "同步空间 account_id 不能为空"}), 400
         dedup_ws = bool(body.get("dedup_workspaces", bool(target_ws)))
         if target:
             targets = [target]

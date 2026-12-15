@@ -173,11 +173,14 @@ def test_sync_shares_latest_members_without_overwriting_entry_auth(workspace):
     w = workspace
     seed(w.db, "main")
     seed(w.db, "other-entry", token_status="error", last_error="expired")
+    seed(w.db, "unrelated", "other-workspace")
+    unrelated_before = next(s for s in w.db.list_mother_snapshots() if s["profile"] == "unrelated")
     with patch.object(bridge, "_read_workspace_snapshot", return_value=({"entitled": 5, "in_use": 1}, [], [])):
         bridge.sync_mother_snapshot("main", w.settings, w.db)
     other = next(s for s in w.db.list_mother_snapshots() if s["profile"] == "other-entry")
     assert other["invites"] == [] and other["pending_invites"] == 0
     assert other["token_status"] == "error" and other["last_error"] == "expired"
+    assert next(s for s in w.db.list_mother_snapshots() if s["profile"] == "unrelated") == unrelated_before
 
 
 def test_workspace_routes_to_healthy_entry_and_uses_healthy_snapshot():

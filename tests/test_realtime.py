@@ -161,3 +161,30 @@ def test_head_requests_do_not_leak_subscriber_slots(realtime):
             assert stream.status_code == 200
         finally:
             stream.close()
+
+
+@pytest.mark.parametrize("endpoint,body,expected", [
+    ("/api/mothers/sync", {"profile": "entry-a"}, ["entry-a"]),
+    ("/api/mothers/sync", {"account_id": "workspace-a"}, ["entry-a"]),
+    ("/api/mothers/batch", {"action": "sync", "profiles": ["entry-a"]}, ["entry-a"]),
+    ("/api/mothers/sync", {"dedup_workspaces": True}, ["entry-a", "entry-b"]),
+])
+def test_sync_requests_only_contact_the_requested_targets(realtime, endpoint, body, expected):
+    entries = [
+        {"profile": "entry-a", "account_id": "workspace-a", "enabled": True, "has_token": True},
+        {"profile": "entry-b", "account_id": "workspace-b", "enabled": True, "has_token": True},
+    ]
+    with patch.object(webapp, "list_configured_mothers", return_value=entries), patch.object(webapp, "sync_mother_snapshot") as sync:
+        response = realtime.client.post(endpoint, json=body)
+    assert response.status_code == 200 and response.get_json()["ok"] is True
+    assert sorted(call.args[0] for call in sync.call_args_list) == expected
+
+
+@pytest.mark.parametrize("field", ["profile", "account_id"])
+@pytest.mark.parametrize("value", ["", "   ", None])
+def test_empty_explicit_sync_target_cannot_fall_back_to_sync_all(realtime, field, value):
+    with patch.object(webapp, "sync_mother_snapshot") as sync:
+        response = realtime.client.post("/api/mothers/sync", json={field: value, "dedup_workspaces": True})
+    assert response.status_code == 400
+    assert response.get_json()["ok"] is False
+    sync.assert_not_called()

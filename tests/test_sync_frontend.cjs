@@ -161,6 +161,62 @@ test("profile and selected batch sync keep their existing endpoint payloads", as
   }
 });
 
+test("single sync only marks its own controls busy, including after SSE redraw", async () => {
+  const h = harness();
+  const row = button("同步", { "data-mrow-act": "sync", "data-m-prof": "entry-a" });
+  const workspace = button("🔄 同步空间", { "data-mrow-act": "sync", "data-m-prof": "entry-a" });
+  const unrelated = button("同步", { "data-mrow-act": "sync", "data-m-prof": "entry-b" });
+  h.syncButtons.push(row, workspace, unrelated);
+  const operation = h.context.handleMotherRowAction("sync", "entry-a");
+  assert.equal(row.textContent, "同步中...");
+  assert.equal(workspace.textContent, "同步中...");
+  assert.equal(unrelated.textContent, "同步");
+  assert.equal(h.all.textContent, "🔄 同步全部空间");
+  assert.equal(h.batch.textContent, "🔄 批量同步");
+  assert.match(h.toasts[0].message, /entry-a/);
+  assert.equal(unrelated.disabled, true);
+  assert.deepEqual(JSON.parse(h.pending[0].init.body), { profile: "entry-a" });
+  const redrawn = button("同步", { "data-mrow-act": "sync", "data-m-prof": "entry-b" });
+  h.syncButtons.push(redrawn);
+  h.context.updateMotherSyncButtons();
+  assert.equal(redrawn.textContent, "同步");
+  assert.equal(redrawn.disabled, true);
+  h.reply(0, { ok: true });
+  await tick();
+  h.reply(1, { mothers: [] });
+  await operation;
+  for (const btn of [row, workspace, unrelated, redrawn, h.all, h.batch]) assert.equal(btn.disabled, false);
+  assert.equal(row.textContent, "同步");
+  assert.equal(workspace.textContent, "🔄 同步空间");
+});
+
+test("selected batch sync only marks selected profiles and the batch control", async () => {
+  const h = harness();
+  const selected = button("同步", { "data-mrow-act": "sync", "data-m-prof": "entry-b" });
+  const unrelated = button("同步", { "data-mrow-act": "sync", "data-m-prof": "entry-c" });
+  h.syncButtons.push(selected, unrelated);
+  const operation = h.batch.click();
+  assert.equal(selected.textContent, "同步中...");
+  assert.equal(h.batch.textContent, "同步中...");
+  assert.equal(unrelated.textContent, "同步");
+  assert.equal(h.all.textContent, "🔄 同步全部空间");
+  h.reply(0, { ok: true });
+  await tick();
+  h.reply(1, { mothers: [] });
+  await operation;
+});
+
+test("missing single-sync profile never sends an unscoped request", async () => {
+  const h = harness();
+  for (const profile of [null, undefined, "", "   "]) {
+    const operation = h.context.handleMotherRowAction("sync", profile);
+    assert.equal(h.pending.length, 0);
+    await operation;
+  }
+  assert.equal(h.pending.length, 0);
+  assert.equal(h.toasts.at(-1).type, "err");
+});
+
 test("partial sync errors still refresh state and display the real error", async () => {
   const h = harness();
   const operation = h.all.click();
