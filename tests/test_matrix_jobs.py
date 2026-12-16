@@ -6,11 +6,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from src import webapp
+from src import team_bridge, webapp
 from src.config import load_settings
 from src.db import AccountDB
 from src.matrix_engine import MatrixEngine
 from teamctl import config as team_config
+from teamctl.vendor.oauth_protocol import ProtocolError
 
 
 @pytest.fixture
@@ -105,17 +106,45 @@ def test_stop_after_start_is_not_erased_by_delayed_worker(fill_job):
     job.join.assert_called_once()
 
 
-def test_cancel_during_presync_stops_before_promotions_and_joins(fill_job):
+def test_fill_reads_local_capacity_and_only_syncs_after_join(fill_job, monkeypatch):
     job = fill_job
-    job.sync.side_effect = lambda *a, **kw: job.engine.stop()
-    with pytest.MonkeyPatch.context() as mp:
-        promote = Mock()
-        mp.setattr(job.engine, "promote_existing_non_owners", promote)
-        result = job.engine.fill_workspace_seats(account_ids=[job.picked["id"]])
+    def after_join(*args, **kwargs):
+        job.join.assert_called_once()
+    job.sync.side_effect = after_join
+    promote = Mock()
+    monkeypatch.setattr(job.engine, "promote_existing_non_owners", promote)
+    result = job.engine.fill_workspace_seats(account_ids=[job.picked["id"]])
     promote.assert_not_called()
-    job.join.assert_not_called()
-    assert result["attempted"] == 0
-    assert result["stopped"] is True
+    assert result["joined"] == result["attempted"] == 1
+    assert result["errors"] == []
+    job.sync.assert_called_once()
+    assert job.sync.call_args.args[0] == "owner"
+
+
+def test_fill_does_not_contact_full_unrelated_workspace(fill_job):
+    job = fill_job
+    data = team_config.load_all()
+    data["accounts"]["unrelated"] = {
+        "email": "unrelated@example.test", "account_id": "space-full",
+        "enabled": True, "authorization": "Bearer unrelated-token",
+    }
+    team_config.save_all(data)
+    job.db.upsert_mother_snapshot({**job.snapshot, "profile": "unrelated", "account_id": "space-full", "seats_used": 3})
+    def sync(profile, *args, **kwargs):
+        assert profile == "owner", "full workspace must not be queried"
+    job.sync.side_effect = sync
+    result = job.engine.fill_workspace_seats(account_ids=[job.picked["id"]])
+    assert result["joined"] == 1
+    assert result["errors"] == []
+    assert [c.args[0] for c in job.sync.call_args_list] == ["owner"]
+
+
+def test_fill_stored_pending_invites_reduce_planned_seats(fill_job):
+    job = fill_job
+    job.db.upsert_mother_snapshot({**job.snapshot, "pending_invites": 1})
+    result = job.engine.fill_workspace_seats(concurrency=1)
+    assert result["planned"] == result["attempted"] == result["joined"] == 1
+    job.join.assert_called_once()
 
 
 def test_canceled_queued_seats_are_not_counted_as_attempts(fill_job):
@@ -193,3 +222,139 @@ def test_failed_thread_start_releases_job_reservation(fill_job, monkeypatch):
     assert start_fill(job)["started"]
     job.queued.pop()()
     job.join.assert_called_once()
+
+
+@pytest.mark.parametrize("login_ok", [0, 1])
+def test_manual_discovery_rechecks_selected_rebound_account(fill_job, monkeypatch, login_ok):
+    job = fill_job
+    aid = job.picked["id"]
+    job.db.update_fields(aid, login_ok=login_ok, rebind_ok=1, web_access_token="existing-token")
+    other_before = job.db.get_account_by_email("other@example.test")
+    def probe(token, **kwargs):
+        assert token == "existing-token"
+        assert job.db.get_account(aid)["status"] == "running"
+        assert "0/1" in job.engine.status()["message"]
+        return []
+    discover = Mock(side_effect=probe)
+    login = Mock()
+    rebind = Mock()
+    promote = Mock()
+    monkeypatch.setattr(job.engine, "_discover_fn", discover)
+    monkeypatch.setattr(job.engine, "_login_discover_fn", login)
+    monkeypatch.setattr(job.engine, "_rebind_fn", rebind)
+    monkeypatch.setattr(job.engine, "promote_existing_non_owners", promote)
+    start_fill(job, mode="discover_group", rebind_2fa=False)
+    job.queued.pop()()
+    discover.assert_called_once()
+    login.assert_not_called()
+    rebind.assert_not_called()
+    promote.assert_not_called()
+    job.sync.assert_not_called()
+    assert job.db.get_account_by_email("other@example.test") == other_before
+    assert "探活 1/1" in job.engine.status()["last_summary"]
+    assert job.engine.status()["last_error"] == ""
+
+
+def test_automatic_discovery_keeps_skip_rule(fill_job, monkeypatch):
+    job = fill_job
+    job.db.update_fields(job.picked["id"], rebind_ok=1)
+    login = Mock()
+    monkeypatch.setattr(job.engine, "_login_discover_fn", login)
+    result = job.engine.discover_and_group_accounts([job.picked["id"]], rebind_2fa=False)
+    assert result["processed"] == 0
+    login.assert_not_called()
+
+
+def test_manual_discovery_401_relogs_once_without_rotating_2fa(fill_job, monkeypatch):
+    job = fill_job
+    aid = job.picked["id"]
+    job.db.update_fields(aid, login_ok=1, rebind_ok=1, web_access_token="old-token")
+    discover = Mock(side_effect=ProtocolError("HTTP 401", status=401))
+    login = Mock(return_value={"access_token": "fresh-token", "discovered_workspaces": []})
+    rebind = Mock()
+    monkeypatch.setattr(job.engine, "_discover_fn", discover)
+    monkeypatch.setattr(job.engine, "_login_discover_fn", login)
+    monkeypatch.setattr(job.engine, "_rebind_fn", rebind)
+    start_fill(job, mode="discover_group", rebind_2fa=False)
+    job.queued.pop()()
+    discover.assert_called_once()
+    login.assert_called_once()
+    rebind.assert_not_called()
+    assert job.db.get_account(aid, include_secrets=True)["web_access_token"] == "fresh-token"
+    assert job.engine.status()["last_error"] == ""
+
+
+@pytest.mark.parametrize("error", [
+    ProtocolError("upstream unavailable"),
+    ProtocolError("HTTP 403", code="workspace_discovery_http", status=403),
+])
+def test_manual_discovery_error_visible_and_known_spaces_preserved(fill_job, monkeypatch, error):
+    job = fill_job
+    aid = job.picked["id"]
+    job.db.update_fields(aid, login_ok=1, rebind_ok=1, web_access_token="token", discovered_workspaces='["known-space"]')
+    monkeypatch.setattr(job.engine, "_discover_fn", Mock(side_effect=error))
+    start_fill(job, mode="discover_group", rebind_2fa=False)
+    job.queued.pop()()
+    assert str(error) in job.engine.status()["last_error"]
+    assert "探活 0/1" in job.engine.status()["last_summary"]
+    row = job.db.get_account(aid)
+    assert row["status"] == "failed"
+    assert row["account_health"] == "healthy"
+    assert json.loads(row["discovered_workspaces"]) == ["known-space"]
+
+
+def test_manual_discovery_syncs_only_discovered_selected_space(fill_job, monkeypatch):
+    job = fill_job
+    job.db.update_fields(job.picked["id"], login_ok=1, rebind_ok=1, web_access_token="token")
+    monkeypatch.setattr(job.engine, "_discover_fn", Mock(return_value=[{
+        "account_id": "selected-space", "plan_type": "team", "role": "account-owner",
+    }]))
+    promote = Mock()
+    monkeypatch.setattr(job.engine, "promote_existing_non_owners", promote)
+    start_fill(job, mode="discover_group", rebind_2fa=False)
+    job.queued.pop()()
+    job.sync.assert_called_once()
+    profile = team_config.load_profile(job.sync.call_args.args[0])
+    assert profile["email"] == job.picked["email"]
+    assert profile["account_id"] == "selected-space"
+    promote.assert_not_called()
+    assert "识别空间 1" in job.engine.status()["last_summary"]
+
+
+def test_manual_discovery_reports_ineligible_selection(fill_job):
+    job = fill_job
+    job.db.update_fields(job.picked["id"], totp_secret="")
+    start_fill(job, mode="discover_group", rebind_2fa=False)
+    job.queued.pop()()
+    assert "2FA" in job.engine.status()["last_error"]
+
+
+@pytest.mark.parametrize("status,payload", [(401, {}), (403, {}), (500, {}), (200, None), (200, {}), (200, ValueError("invalid JSON"))])
+def test_discovery_http_errors_are_not_empty_workspace_success(monkeypatch, status, payload):
+    response = Mock(status_code=status)
+    if isinstance(payload, Exception):
+        response.json.side_effect = payload
+    else:
+        response.json.return_value = payload
+    session = Mock()
+    session.get.return_value = response
+    context = Mock()
+    context.__enter__ = Mock(return_value=session)
+    context.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(team_bridge, "_cffi_session", Mock(return_value=context))
+    with pytest.raises(ProtocolError) as err:
+        team_bridge.discover_account_workspaces("test-token")
+    if status != 200:
+        assert err.value.status == status
+
+
+def test_discovery_valid_empty_accounts_is_success(monkeypatch):
+    response = Mock(status_code=200)
+    response.json.return_value = {"accounts": {}}
+    session = Mock()
+    session.get.return_value = response
+    context = Mock()
+    context.__enter__ = Mock(return_value=session)
+    context.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(team_bridge, "_cffi_session", Mock(return_value=context))
+    assert team_bridge.discover_account_workspaces("test-token") == []

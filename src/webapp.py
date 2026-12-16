@@ -1443,9 +1443,16 @@ def create_app(
                         message="正在换2FA并按 Workspace ID 分组..." if rebind_2fa else "正在登录查席位并按 Workspace ID 分组...",
                         last_error="",
                     )
-                    r = matrix.discover_and_group_accounts(ids or None, rebind_2fa=rebind_2fa, concurrency=conc)
-                    msg = f"登录 {r.get('logged_in', 0)} · 识别空间 {r['workspaces_found']}" + (f" · 换2FA {r['rebound']}" if r.get("rebound") else "")
-                    matrix._set_state(active=False, phase="idle", message=msg, last_summary=msg, last_run_at=matrix.status().get("last_run_at") or "")
+                    r = matrix.discover_and_group_accounts(ids or None, rebind_2fa=rebind_2fa, concurrency=conc, refresh_existing=True)
+                    msg = f"探活 {r['succeeded']}/{r['processed']} · 登录 {r.get('logged_in', 0)} · 识别空间 {r['workspaces_found']}"
+                    if r.get("rebound"):
+                        msg += f" · 换2FA {r['rebound']}"
+                    if r.get("skipped"):
+                        msg += f" · 跳过 {r['skipped']}"
+                    details = list(r.get("errors") or [])
+                    if r.get("reason"):
+                        details.append(r["reason"])
+                    matrix._set_state(active=False, phase="idle", message=msg, last_summary=msg, last_error="；".join(details[:3]))
                 elif mode == "fill_seats":
                     matrix._set_state(
                         active=True,

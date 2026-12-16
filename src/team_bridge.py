@@ -389,13 +389,19 @@ def discover_account_workspaces(access_token: str, *, proxy: str = "", timeout: 
         if proxy:
             kwargs["proxies"] = {"http": proxy, "https": proxy}
         resp = sess.get(ACCOUNT_CHECK_URL, **kwargs)
-        if int(resp.status_code or 0) != 200:
-            return []
+        status = int(resp.status_code or 0)
+        if status != 200:
+            raise ProtocolError(
+                f"账号空间探测失败: HTTP {status}", code="workspace_discovery_http", status=status,
+                retryable=status in {403, 408, 429, 500, 502, 503, 504},
+            )
         try:
             payload = resp.json()
-        except Exception:
-            return []
-        return parse_account_check_workspaces(payload if isinstance(payload, Mapping) else None)
+        except Exception as exc:
+            raise ProtocolError("账号空间探测返回无效 JSON", code="workspace_discovery_response") from exc
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("accounts"), (Mapping, list)):
+            raise ProtocolError("账号空间探测返回缺少 accounts 数据", code="workspace_discovery_response")
+        return parse_account_check_workspaces(payload)
 
 
 def _discover_team_workspace_id(access_token: str, *, proxy: str = "", timeout: float = 20.0) -> str:

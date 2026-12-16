@@ -22,6 +22,7 @@ from .rebind_service import rebind_child_2fa
 from .services.proxy_service import run_with_proxy_retry
 from .sms_bridge import SmsReceiverClient, SmsReceiverConfig
 from .team_bridge import (
+    _is_jwt_expired,
     auto_group_discovered_workspaces,
     build_workspaces_summary,
     discover_account_workspaces,
@@ -62,6 +63,10 @@ def _is_fatal_account_error(exc: Exception) -> tuple[bool, bool]:
     code = str(getattr(exc, "code", "") or "").strip().lower()
     status = int(getattr(exc, "status", 0) or 0)
     msg = str(exc or "").lower()
+
+    # A failed discovery request does not prove that the account itself is dead.
+    if code in {"workspace_discovery_http", "workspace_discovery_response"}:
+        return False, False
 
     if code in _FATAL_ACCOUNT_CODES or any(
         kw in msg
@@ -412,6 +417,7 @@ class MatrixEngine:
         *,
         rebind_2fa: bool | None = None,
         concurrency: int = 3,
+        refresh_existing: bool = False,
     ) -> dict[str, Any]:
         """Log in (default without rotating 2FA) and auto-discover & group Team Workspaces."""
         do_rebind = self.settings.get_bool("AUTO_REBIND_2FA", False) if rebind_2fa is None else bool(rebind_2fa)
@@ -427,30 +433,55 @@ class MatrixEngine:
             and r.get("totp_secret")
             and str(r.get("status") or "") != "running"
             and str(r.get("account_health") or "healthy") == "healthy"
-            and (
+            and (refresh_existing or (
                 (not int(r.get("rebind_ok") or 0) or not int(r.get("login_ok") or 0) or str(r.get("discovered_workspaces") or "[]") == "[]")
                 if do_rebind
                 else (not int(r.get("login_ok") or 0) and not int(r.get("rebind_ok") or 0))
-            )
+            ))
         ]
         if not targets:
-            return {"processed": 0, "logged_in": 0, "rebound": 0, "workspaces_found": 0, "errors": []}
+            return {
+                "processed": 0, "succeeded": 0, "skipped": len(rows), "logged_in": 0,
+                "rebound": 0, "workspaces_found": 0, "errors": [],
+                "reason": "本次没有健康、未运行且密码和 2FA 齐全的可探活账号" if refresh_existing else "",
+            }
 
+        processed = 0
+        succeeded = 0
         logged_in = 0
         rebound = 0
         ws_found = 0
         errors: list[str] = []
+        discovered_by_email: dict[str, set[str]] = {}
         lock = threading.Lock()
+        if self.status().get("active"):
+            self._set_state(message=f"探活查席位：已处理 0/{len(targets)}")
 
         def _work(acc: dict[str, Any]) -> None:
-            nonlocal logged_in, rebound, ws_found
+            nonlocal processed, succeeded, logged_in, rebound, ws_found
             if self._stop_event.is_set():
                 return
             aid = acc["id"]
             email = acc["email"]
             pwd = acc["password"]
             totp = acc["totp_secret"]
+            def _login() -> dict[str, Any]:
+                nonlocal logged_in
+                out = self._run_with_proxy_retry(
+                    lambda px: self._login_discover_fn(
+                        email=email, password=pwd, totp_secret=totp, proxy=px,
+                        stage_cb=lambda st: self.db.update_fields(aid, stage=st),
+                        log=lambda m: self.db.append_log(aid, m, stage="登录查席位", proxy=px),
+                    )
+                )
+                token = str(out.get("access_token") or "").strip()
+                self.db.update_fields(aid, login_ok=1, **({"web_access_token": token} if token else {}))
+                with lock:
+                    logged_in += 1
+                return out
+
             try:
+                self.db.update_fields(aid, status="running", stage="探活查席位", message="正在检查账号和工作空间...", error_code="")
                 web_tok = str(acc.get("web_access_token") or "").strip()
                 sess_tok = ""
                 if do_rebind and not int(acc.get("rebind_ok") or 0):
@@ -485,51 +516,43 @@ class MatrixEngine:
                     with lock:
                         rebound += 1
                         logged_in += 1
-                elif not int(acc.get("login_ok") or 0) or not web_tok:
-                    lout = self._run_with_proxy_retry(
-                        lambda px: self._login_discover_fn(
-                            email=email,
-                            password=pwd,
-                            totp_secret=totp,
-                            proxy=px,
-                            stage_cb=lambda st: self.db.update_fields(aid, stage=st),
-                            log=lambda m: self.db.append_log(aid, m, stage="登录查席位", proxy=px),
-                        )
-                    )
+                elif not web_tok or _is_jwt_expired(web_tok) or (not refresh_existing and not int(acc.get("login_ok") or 0)):
+                    lout = _login()
                     web_tok = str(lout.get("access_token") or "").strip()
                     sess_tok = str(lout.get("session_token") or "").strip()
                     disc = list(lout.get("discovered_workspaces") or [])
-                    self.db.update_fields(
-                        aid,
-                        login_ok=1,
-                        **({"web_access_token": web_tok} if web_tok else {}),
-                    )
-                    with lock:
-                        logged_in += 1
                 else:
-                    disc = self._run_with_proxy_retry(lambda px: self._discover_fn(web_tok, proxy=px))
+                    try:
+                        disc = self._run_with_proxy_retry(lambda px: self._discover_fn(web_tok, proxy=px))
+                    except ProtocolError as exc:
+                        if exc.status != 401:
+                            raise
+                        lout = _login()
+                        web_tok = str(lout.get("access_token") or "").strip()
+                        sess_tok = str(lout.get("session_token") or "").strip()
+                        disc = list(lout.get("discovered_workspaces") or [])
 
                 if disc:
                     fresh = self.db.get_account(aid, include_secrets=True) or acc
-                    wids = auto_group_discovered_workspaces(
-                        fresh,
-                        disc,
-                        self.settings,
-                        self.db,
-                        register_mother=True,
-                        access_token=web_tok,
-                        session_token=sess_tok,
-                    )
                     with lock:
+                        wids = auto_group_discovered_workspaces(
+                            fresh, disc, self.settings, self.db, register_mother=True,
+                            access_token=web_tok, session_token=sess_tok,
+                        )
+                        discovered_by_email[email.casefold()] = set(wids)
                         ws_found += len(wids)
                 else:
                     self.db.update_fields(aid, discovered_workspaces=json.dumps([]))
                 self.db.update_fields(
                     aid,
                     status="success",
+                    login_ok=1,
+                    error_code="",
                     stage="有席位待拉满" if disc else "无自有席位",
                     message=f"登录成功，发现 {len(disc)} 个工作空间" if disc else "登录成功，无自有席位，可互相入坑",
                 )
+                with lock:
+                    succeeded += 1
             except Exception as exc:
                 abnormal, dead = _is_fatal_account_error(exc)
                 self.db.update_fields(
@@ -542,9 +565,36 @@ class MatrixEngine:
                 )
                 with lock:
                     errors.append(f"{email}: {exc}")
+            finally:
+                with lock:
+                    processed += 1
+                    if self.status().get("active"):
+                        self._set_state(message=f"探活查席位：已处理 {processed}/{len(targets)} · 成功 {succeeded}")
 
         with ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(targets)))) as pool:
             list(pool.map(_work, targets))
+
+        if refresh_existing:
+            # Manual probing may read only spaces discovered by the selected accounts.
+            seen_ws: set[str] = set()
+            for m in list_configured_mothers(self.settings):
+                if self._stop_event.is_set():
+                    break
+                wid = str(m.get("account_id") or "").strip()
+                owned = discovered_by_email.get(str(m.get("email") or "").casefold(), set())
+                if not wid or wid not in owned or wid in seen_ws or not m.get("enabled", True):
+                    continue
+                seen_ws.add(wid)
+                if self.status().get("active"):
+                    self._set_state(message=f"探活 {succeeded}/{processed} · 正在读取空间 {wid[:8]} 的席位...")
+                try:
+                    self._sync_mother_fn(m["profile"], self.settings, self.db, router=self.proxy_router)
+                except Exception as exc:
+                    errors.append(f"空间 {wid[:8]} 席位读取失败: {exc}")
+            return {
+                "processed": processed, "succeeded": succeeded, "skipped": len(rows) - processed,
+                "logged_in": logged_in, "rebound": rebound, "workspaces_found": ws_found, "errors": errors[:20],
+            }
 
         # Sync any newly discovered Mother Workspaces once per Workspace
         try:
@@ -568,7 +618,7 @@ class MatrixEngine:
 
         self.sync_workspace_members_to_matrix()
         self.promote_existing_non_owners()
-        return {"processed": len(targets), "logged_in": logged_in, "rebound": rebound, "workspaces_found": ws_found, "errors": errors[:20]}
+        return {"processed": processed, "succeeded": succeeded, "logged_in": logged_in, "rebound": rebound, "workspaces_found": ws_found, "errors": errors[:20]}
 
     def promote_existing_non_owners(self, target_workspaces: list[str] | None = None) -> int:
         """Promote any non-owner Workspace members (`standard-user` / `member`) to `account-owner`."""
@@ -621,31 +671,9 @@ class MatrixEngine:
         """Automatically invite & promote healthy pool accounts into every empty seat across Workspaces."""
         empty_result = {"joined": 0, "attempted": 0, "planned": 0, "skipped": 0, "errors": []}
         errors: list[str] = []
-        mothers_init = list_configured_mothers(self.settings)
-        ws_filter_init = set(target_workspaces) if target_workspaces else None
-        synced_wids: set[str] = set()
-        for m in mothers_init:
-            if self._stop_event.is_set():
-                return {**empty_result, "errors": errors[:20], "stopped": True}
-            if not m.get("enabled", True):
-                continue
-            wid_m = str(m.get("account_id") or "").strip()
-            if not wid_m or wid_m in synced_wids:
-                continue
-            if ws_filter_init is not None and wid_m not in ws_filter_init:
-                continue
-            synced_wids.add(wid_m)
-            if self.status().get("active"):
-                self._set_state(message=f"正在检查第 {len(synced_wids)} 个空间的空位...")
-            try:
-                self._sync_mother_fn(m["profile"], self.settings, self.db, router=self.proxy_router)
-            except Exception as exc:
-                errors.append(f"空间 {wid_m[:8]} 同步失败: {exc}")
         if self._stop_event.is_set():
             return {**empty_result, "errors": errors[:20], "stopped": True}
-        self.promote_existing_non_owners(target_workspaces)
-        if self._stop_event.is_set():
-            return {**empty_result, "errors": errors[:20], "stopped": True}
+        # Plan from stored capacity; actual joins validate membership upstream.
         self.sync_workspace_members_to_matrix()
         mothers = list_configured_mothers(self.settings)
         snaps = {s["profile"]: s for s in self.db.list_mother_snapshots()}
