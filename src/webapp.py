@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import hmac
 import io
 import json
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from typing import Any
@@ -180,6 +182,42 @@ def create_app(
         if request.path.startswith("/api/") or request.path in ("/", "/login"):
             resp.headers["Cache-Control"] = "no-store, private"
         return resp
+
+    @app.after_request
+    def _compress_state_transport(resp):
+        if request.path not in ("/api/state", "/api/events") or resp.status_code != 200:
+            return resp
+        resp.vary.add("Accept-Encoding")
+        if request.accept_encodings["gzip"] <= 0 or "Content-Encoding" in resp.headers:
+            return resp
+        resp.headers["Content-Encoding"] = "gzip"
+        if request.path == "/api/state":
+            resp.set_data(gzip.compress(resp.get_data(), compresslevel=1, mtime=0))
+            return resp
+
+        original = resp.response
+        close = getattr(original, "close", None)
+
+        def compressed_events():
+            compressor = zlib.compressobj(level=1, wbits=31)
+            try:
+                for chunk in original:
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8")
+                    # Flush every event, including heartbeats, without waiting for the stream to end.
+                    yield compressor.compress(chunk) + compressor.flush(zlib.Z_SYNC_FLUSH)
+                yield compressor.flush()
+            finally:
+                if close is not None:
+                    close()
+
+        resp.response = compressed_events()
+        resp.headers.pop("Content-Length", None)
+        if close is not None:
+            # HEAD responses can close before the compression generator starts.
+            resp.call_on_close(close)
+        return resp
+
     sse_lock = threading.Lock()
     sse_active = {"count": 0}
     sync_lock = threading.Lock()

@@ -1,7 +1,9 @@
 """Regression tests for persistent SSE and status changes outside SQLite."""
+import gzip
 import json
 import sys
 import threading
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -120,6 +122,106 @@ def test_management_responses_are_not_cacheable(realtime):
     for client in (realtime.client, realtime.app.test_client()):
         response = client.get("/api/state")
         assert response.headers["Cache-Control"] == "no-store, private"
+
+
+def _populate_large_workspace_state(realtime):
+    profiles = {}
+    for i in range(35):
+        members = [
+            {"user_id": f"user-{i}-{j}", "email": f"member-{i}-{j}@example.test",
+             "name": "Workspace member", "role": "account-owner"}
+            for j in range(5)
+        ]
+        for j in range(5):
+            profile = f"entry-{i}-{j}"
+            profiles[profile] = {"email": members[j]["email"], "account_id": f"workspace-{i}", "protected": False}
+            realtime.db.upsert_mother_snapshot({
+                **profiles[profile], "profile": profile, "members": members, "invites": [],
+                "seats_used": 5, "seats_entitled": 5, "token_status": "valid",
+            })
+    team_config.save_all({"accounts": profiles})
+
+
+@pytest.mark.parametrize("accept", ["gzip", "br, gzip;q=0.8", "*"])
+def test_large_state_gzip_preserves_data_and_reduces_wire_bytes(realtime, accept):
+    _populate_large_workspace_state(realtime)
+    plain = realtime.client.get("/api/state")
+    compressed = realtime.client.get("/api/state", headers={"Accept-Encoding": accept})
+    assert compressed.headers["Content-Encoding"] == "gzip"
+    assert "Accept-Encoding" in compressed.vary
+    assert compressed.headers["Cache-Control"] == "no-store, private"
+    assert compressed.content_length == len(compressed.data)
+    assert json.loads(gzip.decompress(compressed.data)) == plain.get_json()
+    assert len(compressed.data) < len(plain.data) / 5
+
+
+@pytest.mark.parametrize("accept", ["", "identity", "gzip;q=0, *;q=1"])
+def test_state_respects_clients_that_do_not_accept_gzip(realtime, accept):
+    response = realtime.client.get("/api/state", headers={"Accept-Encoding": accept})
+    assert "Content-Encoding" not in response.headers
+    assert "Accept-Encoding" in response.vary
+    assert response.get_json()["ok"] is True
+
+
+def test_gzip_sse_flushes_each_state_and_heartbeat_and_releases_slot(realtime):
+    _populate_large_workspace_state(realtime)
+    with patch.object(webapp, "_MAX_SSE_CLIENTS", 1):
+        response = realtime.client.get("/api/events", headers={"Accept-Encoding": "gzip"}, buffered=False)
+        try:
+            assert response.headers["Content-Encoding"] == "gzip"
+            assert response.headers["X-Accel-Buffering"] == "no"
+            assert response.headers["Cache-Control"] == "no-store, private"
+            assert "Content-Length" not in response.headers
+            decoder = zlib.decompressobj(31)
+            first_chunk = next(response.response)
+            initial = decoder.decompress(first_chunk)
+            assert initial.startswith(b"event: state\n") and initial.endswith(b"\n\n")
+            assert len(first_chunk) < len(initial) / 5
+            heartbeat = decoder.decompress(next(response.response))
+            assert heartbeat.startswith(b"event: ping\n") and heartbeat.endswith(b"\n\n")
+            version = realtime.db.notify_change()
+            changed = decoder.decompress(next(response.response)).decode()
+            assert changed.startswith("event: state\n")
+            assert json.loads(changed.split("data: ", 1)[1])["version"] == version
+            assert not decoder.eof  # each event is readable while the connection stays open
+            assert realtime.client.get("/api/events").status_code == 429
+        finally:
+            response.close()
+        replacement = realtime.client.get("/api/events", buffered=False)
+        try:
+            assert replacement.status_code == 200
+        finally:
+            replacement.close()
+
+
+def test_gzip_sse_head_and_disconnected_client_do_not_hold_slots(realtime):
+    with patch.object(webapp, "_MAX_SSE_CLIENTS", 1):
+        head = realtime.client.head("/api/events", headers={"Accept-Encoding": "gzip"})
+        head.close()
+        response = realtime.client.get(
+            "/api/events", headers={"Accept-Encoding": "gzip"}, buffered=False,
+            environ_overrides={"waitress.client_disconnected": lambda: True},
+        )
+        try:
+            decoder = zlib.decompressobj(31)
+            assert decoder.decompress(next(response.response)).startswith(b"event: state\n")
+            for chunk in response.response:
+                decoder.decompress(chunk)
+            assert decoder.eof
+        finally:
+            response.close()
+        replacement = realtime.client.get("/api/events", buffered=False)
+        try:
+            assert replacement.status_code == 200
+        finally:
+            replacement.close()
+
+
+def test_gzip_does_not_compress_authentication_errors_or_unrelated_routes(realtime):
+    for client, path in [(realtime.app.test_client(), "/api/state"), (realtime.client, "/health")]:
+        response = client.get(path, headers={"Accept-Encoding": "gzip"})
+        assert "Content-Encoding" not in response.headers
+        assert response.get_json() is not None
 
 
 def test_duplicate_sync_rejected_and_lock_released_after_failure(realtime):
