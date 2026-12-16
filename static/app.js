@@ -41,6 +41,7 @@
     stateRequestId: 0,
     mothersSyncing: false,
     motherSyncRequest: null,
+    motherKicking: false,
   };
 
   const { esc, showToast, copyText, api, uiConfirm, uiPrompt } = window.TeamUI;
@@ -1660,7 +1661,9 @@
 
     $("#mMembersTbody")?.addEventListener("click", async (e) => {
       const btn = e.target.closest("[data-kick-uid]");
-      if (!btn || !state.currentMotherProfile || btn.disabled) return;
+      const profile = state.currentMotherProfile;
+      if (!btn || !profile || btn.disabled || state.motherKicking) return;
+      const workspaceId = state.mothers.find((m) => m.profile === profile)?.account_id;
       const uid = btn.getAttribute("data-kick-uid");
       if (btn.dataset.confirming !== "1") {
         btn.dataset.confirming = "1";
@@ -1675,21 +1678,63 @@
         return;
       }
       btn.dataset.confirming = "";
+      state.motherKicking = true;
       btn.disabled = true;
       btn.textContent = "踢出中...";
       showToast(`正在从空间踢出成员...`);
       try {
-        await api(`/api/mothers/${encodeURIComponent(state.currentMotherProfile)}/kick`, {
-          method: "POST",
-          body: { target: uid },
-        });
-        showToast("已成功踢出该成员");
-        await fetchState();
-        openMotherMembers(state.currentMotherProfile);
-      } catch (err) {
+        let result = null;
+        let kickError = null;
+        let refreshError = null;
+        try {
+          result = await api(`/api/mothers/${encodeURIComponent(profile)}/kick`, {
+            method: "POST",
+            body: { target: uid },
+          });
+        } catch (err) {
+          kickError = err;
+          result = err.data;
+        }
+        try {
+          if (Array.isArray(result?.mothers)) {
+            // Invalidate pending GETs and apply only the returned workspace state.
+            ++state.stateRequestId;
+            state.mothers = result.mothers;
+            if (Array.isArray(result.workspaces)) state.workspaces = result.workspaces;
+            if (result.workspace_stats) state.workspaceStats = result.workspace_stats;
+            const motherProfs = new Set(state.mothers.map((m) => m.profile));
+            for (const p of Array.from(state.selectedMothers)) {
+              if (!motherProfs.has(p)) state.selectedMothers.delete(p);
+            }
+            renderMothers();
+            renderMotherList();
+          } else {
+            await fetchState();
+          }
+          const modal = $("#motherMembersModal");
+          if (state.currentMotherProfile === profile && !modal.hidden) {
+            const nextProfile = state.mothers.some((m) => m.profile === profile) ? profile
+              : workspaceId && state.workspaces.find((w) => w.account_id === workspaceId)?.primary_profile;
+            if (nextProfile && state.mothers.some((m) => m.profile === nextProfile)) {
+              openMotherMembers(nextProfile);
+            } else {
+              modal.hidden = true;
+              state.currentMotherProfile = null;
+            }
+          }
+        } catch (err) {
+          refreshError = err;
+        }
+        const errorMessage = kickError?.message || [
+          result?.error,
+          Array.isArray(result?.errors) ? result.errors.join("; ") : "",
+        ].filter(Boolean).join("; ");
+        const message = [errorMessage, refreshError ? `状态刷新失败: ${refreshError.message}` : ""].filter(Boolean).join("; ");
+        showToast(message || "已成功踢出该成员", message ? "err" : "ok");
+      } finally {
+        state.motherKicking = false;
         btn.disabled = false;
         btn.textContent = "踢出空间";
-        showToast(err.message, "err");
       }
     });
 

@@ -564,11 +564,7 @@ def create_app(
         except Exception as exc:
             code = getattr(exc, "code", "")
             status = 403 if code == "protected_mother" else (404 if code == "mother_not_found" else 400)
-            return jsonify({"ok": False, "error": str(exc), "code": code}), status
-        try:
-            sync_mother_snapshot(profile, settings, store, router=runner.proxy_router)
-        except Exception:
-            pass
+            return jsonify(_with_mothers_payload({"ok": False, "error": str(exc), "code": code})), status
         return jsonify(_with_mothers_payload({"ok": True, **res}))
 
     @app.route("/api/mothers/<profile>/invite", methods=["POST"])

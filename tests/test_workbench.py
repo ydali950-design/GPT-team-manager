@@ -290,6 +290,7 @@ class WorkbenchTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "protected_mother")
             mock_api.remove_member.assert_not_called()
 
+            mock_api.remove_member.return_value = {"success": True}
             res = mother_kick_member("main", "child@example.com", self.settings)
             self.assertTrue(res["ok"])
             mock_api.remove_member.assert_called_once_with("u-c1")

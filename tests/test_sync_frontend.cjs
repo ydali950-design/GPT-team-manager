@@ -24,19 +24,21 @@ function button(label, attributes = {}) {
 }
 
 function harness() {
-  const pending = [], applied = [], toasts = [], opened = [];
+  const pending = [], applied = [], toasts = [], opened = [], timers = [];
   const all = button("🔄 同步全部空间");
   const batch = button("🔄 批量同步", { "data-mbatch": "sync" });
   const clear = button("🧹 清理待接邀请");
   const modal = { hidden: false };
+  const members = button("");
   const grid = button(""), groups = button("");
   const syncButtons = [all, batch];
   const elements = new Map([
     ["#btnSyncMothers", all], ["#btnModalClearInvites", clear], ["#motherMembersModal", modal],
     ["#mothersGrid", grid], ["#workspacesGroupWrap", groups],
+    ["#mMembersTbody", members],
   ]);
   const state = {
-    filter: "all", search: "", workspaceFilter: "", stateRequestId: 0, mothersSyncing: false,
+    filter: "all", search: "", workspaceFilter: "", stateRequestId: 0, mothersSyncing: false, motherKicking: false,
     currentMotherProfile: "entry-a", selectedMothers: new Set(["entry-a", "entry-b"]),
     mothers: [{ profile: "entry-a", invites: [{ email: "pending@example.test" }] }], workspaces: [],
   };
@@ -47,6 +49,7 @@ function harness() {
     $: (selector) => elements.get(selector) || null,
     $$: (selector) => selector === "[data-mbatch]" ? [batch] : syncButtons,
     showToast: (message, type = "ok") => toasts.push({ message, type }),
+    setTimeout: (fn, ms) => timers.push({ fn, ms }),
     uiConfirm: async () => true,
     filterMothersList: (mothers) => mothers,
     applyStatePayload: (data) => { applied.push(data); Object.assign(state, data); },
@@ -67,12 +70,54 @@ function harness() {
     section('    $("#mothersGrid")?.addEventListener', "    // Mother / Workspace view toggle"),
     section('    $("#workspacesGroupWrap")?.addEventListener("click"', "    // Mother List filters"),
     section('    $$("[data-mbatch]").forEach', '    $("#mMembersTbody")?.addEventListener'),
+    section('    $("#mMembersTbody")?.addEventListener', '    $("#btnModalPromoteAll")?.addEventListener'),
     section('    $("#btnModalClearInvites")?.addEventListener', "    // Import child accounts"),
   ].join("\n"), context);
   const reply = (index, data, status = 200) => pending[index].resolve({
     status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(data),
   });
-  return { context, state, all, batch, clear, modal, grid, groups, syncButtons, elements, pending, reply, applied, toasts, opened };
+  return { context, state, all, batch, clear, modal, members, grid, groups, syncButtons, elements, pending, reply, applied, toasts, opened, timers };
+}
+
+function kickHarness() {
+  const h = harness();
+  const mother = {
+    profile: "entry-a", account_id: "workspace-a", seats_used: 2, seats_entitled: 5, seats_free: 3,
+    members: [
+      { user_id: "member-a", email: "removed@example.test", role: "member" },
+      { user_id: "member-b", email: "remaining@example.test", role: "account-owner" },
+    ],
+  };
+  const workspace = {
+    account_id: "workspace-a", group_key: "workspace-a", primary_profile: "entry-a", profiles: ["entry-a"],
+    mothers: [mother], seats_used: 2, seats_entitled: 5, seats_free: 3, member_count: 2,
+  };
+  h.state.mothers = [mother];
+  h.state.workspaces = [workspace];
+  h.state.workspaceStats = { workspace_count: 1, seats_used: 2, seats_free: 3 };
+  h.state.accounts = [{ id: "pool-a", email: "pool@example.test" }];
+  h.state.stats = { total: 1 };
+  h.state.batch = { active: true };
+  h.elements.set("#mMembersTitle", {});
+  h.elements.set("#mMembersSummary", {});
+  h.elements.set("#mStatUsed", {});
+  vm.runInContext(section("  function openMotherMembers(", "  async function openLogs("), h.context);
+  const open = h.context.openMotherMembers;
+  h.context.openMotherMembers = (profile) => {
+    h.opened.push({ profile, mothers: h.state.mothers });
+    open(profile);
+  };
+  h.context.openMotherMembers("entry-a");
+  h.opened.length = 0;
+  const kick = renderedButtons(h.members).find(btn => btn.getAttribute("data-kick-uid") === "member-a");
+  const freshMother = { ...mother, members: [mother.members[1]], seats_used: 1, seats_free: 4 };
+  const result = {
+    ok: true,
+    mothers: [freshMother],
+    workspaces: [{ ...workspace, mothers: [freshMother], seats_used: 1, seats_free: 4, member_count: 1 }],
+    workspace_stats: { workspace_count: 1, seats_used: 1, seats_free: 4 },
+  };
+  return { ...h, kick, result };
 }
 
 function matrixHarness(matrix = {}) {
@@ -325,6 +370,287 @@ test("network and refresh failures retain both errors and restore sync controls"
   assert.equal(h.batch.textContent, "🔄 批量同步");
   assert.equal(h.state.mothersSyncing, false);
   assert.deepEqual(h.toasts.at(-1), { message: "同步连接中断; 状态刷新失败: 状态服务不可用", type: "err" });
+});
+
+test("kick applies returned fresh state to the member list and workspace counts without a GET", async () => {
+  const h = kickHarness();
+  const { accounts, stats, batch } = h.state;
+  await h.members.click(h.kick);
+  assert.equal(h.pending.length, 0);
+  assert.equal(h.kick.textContent, "确认踢出?");
+  const operation = h.members.click(h.kick);
+  assert.equal(h.kick.disabled, true);
+  assert.equal(h.kick.textContent, "踢出中...");
+  assert.equal(h.pending[0].url, "/api/mothers/entry-a/kick");
+  assert.equal(h.pending[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(h.pending[0].init.body), { target: "member-a" });
+  h.reply(0, h.result);
+  await tick();
+  assert.equal(h.pending.length, 1);
+  await operation;
+  assert.deepEqual(JSON.parse(JSON.stringify(h.state.mothers)), h.result.mothers);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.state.workspaces)), h.result.workspaces);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.state.workspaceStats)), h.result.workspace_stats);
+  assert.doesNotMatch(h.members.innerHTML, /removed@example\.test|data-kick-uid="member-a"/);
+  assert.match(h.members.innerHTML, /remaining@example\.test/);
+  assert.match(h.elements.get("#mMembersSummary").textContent, /已用席位 1\/5/);
+  assert.equal(h.elements.get("#mStatUsed").textContent, "1");
+  assert.match(h.grid.innerHTML, /成员 \(1\)/);
+  assert.match(h.groups.innerHTML, /成员 \(1\)/);
+  assert.equal(h.state.accounts, accounts);
+  assert.equal(h.state.stats, stats);
+  assert.equal(h.state.batch, batch);
+  assert.deepEqual(h.toasts.at(-1), { message: "已成功踢出该成员", type: "ok" });
+  assert.equal(h.kick.disabled, false);
+  assert.equal(h.kick.textContent, "踢出空间");
+});
+
+test("kick partial failures apply error.data and retain concrete errors without false success", async (t) => {
+  for (const status of [200, 400, 403]) {
+    await t.test(`HTTP ${status}`, async () => {
+      const h = kickHarness();
+      await h.members.click(h.kick);
+      const operation = h.members.click(h.kick);
+      h.reply(0, { ...h.result, ok: false, error: "移除未完成", errors: ["成员删除被拒绝", "HTTP 403"] }, status);
+      await operation;
+      assert.equal(h.pending.length, 1);
+      assert.doesNotMatch(h.members.innerHTML, /removed@example\.test/);
+      assert.equal(h.state.workspaceStats.seats_used, 1);
+      assert.deepEqual(h.toasts.at(-1), { message: "移除未完成; 成员删除被拒绝; HTTP 403", type: "err" });
+      assert.equal(h.toasts.some(toast => toast.message === "已成功踢出该成员"), false);
+      assert.equal(h.kick.disabled, false);
+      assert.equal(h.kick.textContent, "踢出空间");
+    });
+  }
+});
+
+test("kick response errors are visible even when ok is true", async () => {
+  const h = kickHarness();
+  await h.members.click(h.kick);
+  const operation = h.members.click(h.kick);
+  h.reply(0, { ...h.result, errors: ["席位同步失败"] });
+  await tick();
+  assert.equal(h.pending.length, 1);
+  await operation;
+  assert.deepEqual(h.toasts.at(-1), { message: "席位同步失败", type: "err" });
+  assert.equal(h.toasts.some(toast => toast.message === "已成功踢出该成员"), false);
+});
+
+test("kick responses invalidate GETs started before or during the mutation, including partial failures", async (t) => {
+  for (const timing of ["before", "during"]) {
+    for (const ok of [true, false]) {
+      await t.test(`${timing}, ok=${ok}`, async () => {
+        const h = kickHarness();
+        const stale = { mothers: h.state.mothers, workspaces: h.state.workspaces, workspace_stats: h.state.workspaceStats };
+        let get;
+        if (timing === "before") get = h.context.fetchState();
+        await h.members.click(h.kick);
+        const operation = h.members.click(h.kick);
+        if (timing === "during") get = h.context.fetchState();
+        const postIndex = h.pending.findIndex(request => request.init.method === "POST");
+        const getIndex = h.pending.findIndex(request => request.init.method === "GET");
+        h.reply(postIndex, { ...h.result, ok, errors: ok ? [] : ["席位同步失败"] });
+        await tick();
+        assert.equal(h.pending.length, 2);
+        await operation;
+        h.reply(getIndex, stale);
+        await get;
+        assert.equal(h.applied.length, 0);
+        assert.equal(h.state.mothers[0].members.length, 1);
+        assert.equal(h.state.workspaces[0].member_count, 1);
+        assert.equal(h.state.workspaceStats.seats_used, 1);
+        assert.doesNotMatch(h.members.innerHTML, /removed@example\.test/);
+        assert.equal(h.toasts.at(-1).type, ok ? "ok" : "err");
+      });
+    }
+  }
+});
+
+test("kick completion preserves switched or closed member modals on success and error", async (t) => {
+  for (const change of ["switched", "closed"]) {
+    for (const ok of [true, false]) {
+      await t.test(`${change}, ok=${ok}`, async () => {
+        const h = kickHarness();
+        await h.members.click(h.kick);
+        const operation = h.members.click(h.kick);
+        h.result.mothers[0] = { ...h.result.mothers[0], profile: "remaining-entry" };
+        h.result.workspaces[0] = { ...h.result.workspaces[0], primary_profile: "remaining-entry", mothers: h.result.mothers };
+        if (change === "switched") {
+          const other = { profile: "entry-b", members: [{ user_id: "other-member", email: "other@example.test" }] };
+          h.state.mothers.push(other);
+          h.result.mothers.push(other);
+          h.context.openMotherMembers("entry-b");
+        } else {
+          h.modal.hidden = true;
+        }
+        h.opened.length = 0;
+        const contents = h.members.innerHTML;
+        h.reply(0, { ...h.result, ok, errors: ok ? [] : ["席位同步失败"] });
+        await tick();
+        assert.equal(h.pending.length, 1);
+        await operation;
+        assert.equal(h.pending[0].url, "/api/mothers/entry-a/kick");
+        assert.equal(h.state.currentMotherProfile, change === "switched" ? "entry-b" : "entry-a");
+        assert.equal(h.modal.hidden, change === "closed");
+        assert.equal(h.members.innerHTML, contents);
+        assert.equal(h.opened.length, 0);
+        assert.equal(h.state.mothers[0].members.length, 1);
+        assert.equal(h.kick.disabled, false);
+      });
+    }
+  }
+});
+
+test("kick switches a removed entrance to the returned primary profile in the captured workspace", async (t) => {
+  for (const ok of [true, false]) {
+    await t.test(`ok=${ok}`, async () => {
+      const h = kickHarness();
+      const stale = { mothers: h.state.mothers, workspaces: h.state.workspaces, workspace_stats: h.state.workspaceStats };
+      const get = h.context.fetchState();
+      await h.members.click(h.kick);
+      const operation = h.members.click(h.kick);
+      const remaining = { ...h.result.mothers[0], profile: "remaining-entry" };
+      const unrelated = { profile: "other-entry", account_id: "workspace-b", members: [] };
+      const result = {
+        ...h.result, ok, mothers: [unrelated, remaining],
+        ...(ok ? {} : { error: "已移除成员，但剩余入口刷新失败: HTTP 401", code: "member_refresh_failed" }),
+        workspaces: [
+          { account_id: "workspace-b", primary_profile: "other-entry", mothers: [unrelated] },
+          { ...h.result.workspaces[0], primary_profile: "remaining-entry", profiles: ["remaining-entry"], mothers: [remaining] },
+        ],
+      };
+      h.reply(1, result, ok ? 200 : 400);
+      await tick();
+      assert.equal(h.pending.length, 2);
+      await operation;
+      h.reply(0, stale);
+      await get;
+      assert.equal(h.state.currentMotherProfile, "remaining-entry");
+      assert.equal(h.opened.length, 1);
+      assert.equal(h.opened[0].profile, "remaining-entry");
+      assert.equal(h.modal.hidden, false);
+      assert.match(h.elements.get("#mMembersTitle").textContent, /remaining-entry/);
+      assert.match(h.members.innerHTML, /remaining@example\.test/);
+      assert.doesNotMatch(h.members.innerHTML, /removed@example\.test/);
+      assert.equal(h.state.mothers.some(mother => mother.profile === "entry-a"), false);
+      assert.equal(h.state.selectedMothers.has("entry-a"), false);
+      assert.deepEqual(h.toasts.at(-1), {
+        message: ok ? "已成功踢出该成员" : result.error, type: ok ? "ok" : "err",
+      });
+      assert.equal(h.toasts.some(toast => toast.message === "已成功踢出该成员"), ok);
+    });
+  }
+});
+
+test("kick closes the original modal when its workspace has no remaining entrance", async (t) => {
+  for (const ok of [true, false]) {
+    await t.test(`ok=${ok}`, async () => {
+      const h = kickHarness();
+      await h.members.click(h.kick);
+      const operation = h.members.click(h.kick);
+      const unrelated = { profile: "other-entry", account_id: "workspace-b" };
+      h.reply(0, {
+        ok, errors: ok ? [] : ["空间已无可用入口"], mothers: [unrelated],
+        workspaces: [{ account_id: "workspace-b", primary_profile: "other-entry", mothers: [unrelated] }],
+        workspace_stats: { workspace_count: 1 },
+      });
+      await tick();
+      assert.equal(h.pending.length, 1);
+      await operation;
+      assert.equal(h.modal.hidden, true);
+      assert.equal(h.state.currentMotherProfile, null);
+      assert.equal(h.opened.length, 0);
+      assert.equal(h.toasts.at(-1).type, ok ? "ok" : "err");
+    });
+  }
+});
+
+test("pending kicks block repeated clicks even after the member buttons are redrawn, then allow retry", async () => {
+  const h = kickHarness();
+  await h.members.click(h.kick);
+  const operation = h.members.click(h.kick);
+  await h.members.click(h.kick);
+  h.context.openMotherMembers("entry-a");
+  const redrawn = renderedButtons(h.members).find(btn => btn.getAttribute("data-kick-uid") === "member-a");
+  await h.members.click(redrawn);
+  const repeated = h.members.click(redrawn);
+  assert.equal(h.pending.length, 1);
+  await repeated;
+  h.reply(0, { ...h.result, mothers: h.state.mothers, ok: false, error: "删除被拒绝" });
+  await operation;
+  const retry = renderedButtons(h.members).find(btn => btn.getAttribute("data-kick-uid") === "member-a");
+  await h.members.click(retry);
+  const retried = h.members.click(retry);
+  assert.equal(h.pending.length, 2);
+  h.reply(1, h.result);
+  await tick();
+  assert.equal(h.pending.length, 2);
+  await retried;
+  assert.doesNotMatch(h.members.innerHTML, /removed@example\.test/);
+});
+
+test("kick confirmation expires without sending a request", async () => {
+  const h = kickHarness();
+  await h.members.click(h.kick);
+  assert.equal(h.timers[0].ms, 5000);
+  h.timers[0].fn();
+  assert.equal(h.kick.textContent, "踢出空间");
+  await h.members.click(h.kick);
+  assert.equal(h.kick.textContent, "确认踢出?");
+  assert.equal(h.pending.length, 0);
+});
+
+test("kick state payloads preserve fields that were not returned", async () => {
+  const h = kickHarness();
+  const { workspaces, workspaceStats } = h.state;
+  await h.members.click(h.kick);
+  const operation = h.members.click(h.kick);
+  h.reply(0, { ok: true, mothers: h.result.mothers });
+  await tick();
+  assert.equal(h.pending.length, 1);
+  await operation;
+  assert.equal(h.state.workspaces, workspaces);
+  assert.equal(h.state.workspaceStats, workspaceStats);
+  assert.doesNotMatch(h.members.innerHTML, /removed@example\.test/);
+});
+
+test("kick failures without state refresh the modal while preserving the actual error", async () => {
+  const h = kickHarness();
+  await h.members.click(h.kick);
+  const operation = h.members.click(h.kick);
+  h.reply(0, { ok: false, error: "禁止移除受保护账号" }, 403);
+  await tick();
+  assert.equal(h.pending.length, 2);
+  assert.match(h.pending[1].url, /^\/api\/state\?/);
+  assert.equal(h.kick.disabled, true);
+  h.reply(1, { mothers: h.state.mothers });
+  await operation;
+  assert.match(h.members.innerHTML, /removed@example\.test/);
+  assert.deepEqual(h.toasts.at(-1), { message: "禁止移除受保护账号", type: "err" });
+  assert.equal(h.toasts.some(toast => toast.message === "已成功踢出该成员"), false);
+  assert.equal(h.kick.disabled, false);
+});
+
+test("kick fallback refresh failures never report success and restore the control", async (t) => {
+  for (const failure of ["network", "api", "refresh"]) {
+    await t.test(failure, async () => {
+      const h = kickHarness();
+      await h.members.click(h.kick);
+      const operation = h.members.click(h.kick);
+      if (failure === "network") h.pending[0].reject(new Error("踢出连接中断"));
+      else h.reply(0, failure === "api" ? { ok: false, errors: ["删除被拒绝"] } : { ok: true });
+      await tick();
+      assert.equal(h.pending.length, 2);
+      h.pending[1].reject(new Error("状态服务不可用"));
+      await operation;
+      const prefix = failure === "network" ? "踢出连接中断; " : failure === "api" ? "删除被拒绝; " : "";
+      assert.deepEqual(h.toasts.at(-1), { message: `${prefix}状态刷新失败: 状态服务不可用`, type: "err" });
+      assert.equal(h.toasts.some(toast => toast.message === "已成功踢出该成员"), false);
+      assert.equal(h.kick.disabled, false);
+      assert.equal(h.kick.textContent, "踢出空间");
+      assert.equal(h.state.motherKicking, false);
+    });
+  }
 });
 
 test("partial invite cleanup refreshes state and modal, retaining successful count and actual error", async () => {

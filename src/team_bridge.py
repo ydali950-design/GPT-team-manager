@@ -845,6 +845,7 @@ def _sync_mother_snapshot(
     *,
     router: ProxyHealthRouter | None = None,
     _relogin_on_401: bool = True,
+    _removed_member: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     prof = _require_mother_profile(profile_name, settings)
     if not str(prof.get("authorization") or "").strip() and not str(prof.get("session_token") or "").strip():
@@ -856,6 +857,9 @@ def _sync_mother_snapshot(
     try:
         acc_id = str(client.account_id or prof.get("account_id") or "")
         seats, members, invites = _read_workspace_snapshot(client, router)
+        if _removed_member and any(_matches_member(m, *_removed_member) for m in members):
+            # Do not save an eventually-consistent read or re-register the removed Owner.
+            raise ProtocolError("上游成员列表仍包含被移除成员，请稍后同步", code="member_removal_pending")
         invites = _pending_invites(invites)
         tok = jwtinfo.decode(str(client.profile.get("authorization") or ""))
 
@@ -923,6 +927,8 @@ def _sync_mother_snapshot(
         register_workspace_pool_owners(snap, settings, db)
         return snap
     except Exception as exc:
+        if isinstance(exc, ProtocolError) and exc.code == "member_removal_pending":
+            raise
         if (
             _relogin_on_401
             and isinstance(exc, ApiError)
@@ -1515,6 +1521,69 @@ def mother_promote_all(profile_name: str, settings: Settings, *, router: ProxyHe
             pass
 
 
+def _matches_member(member: Mapping[str, Any], email: str, user_id: str) -> bool:
+    return bool(
+        (email and str(member.get("email") or "").strip().casefold() == email)
+        or (user_id and str(member.get("user_id") or member.get("id") or "").strip() == user_id)
+    )
+
+
+def _remove_kicked_member_entries(settings: Settings, db: AccountDB, wid: str, email: str, user_id: str) -> None:
+    """Retire an acknowledged removal in one workspace; keep the account and its other seats."""
+    with team_config._CONFIG_LOCK:
+        accounts = (team_config.load_all() or {}).get("accounts") or {}
+        profiles = [name for name, prof in accounts.items()
+                    if isinstance(prof, dict) and str(prof.get("account_id") or "").strip() == wid
+                    and _matches_member(prof, email, user_id)]
+        result = delete_mothers(profiles, settings, db)
+        if result["skipped_protected"]:
+            raise ProtocolError("成员已踢出，但入口已受保护，无法删除入口", code="protected_mother")
+    if email:
+        db.upsert_seat_credential(email, wid, seat_status="kicked")
+    for snap in db.list_mother_snapshots():
+        if snap["account_id"] != wid:
+            continue
+        members = [m for m in snap["members"] if not _matches_member(m, email, user_id)]
+        removed = len(snap["members"]) - len(members)
+        if removed:
+            db.upsert_mother_snapshot({**snap, "members": members,
+                                      "seats_used": max(len(members), int(snap["seats_used"]) - removed)})
+
+
+def _refresh_after_member_kick(settings: Settings, db: AccountDB, wid: str, email: str, user_id: str,
+                               router: ProxyHealthRouter | None) -> None:
+    errors: list[str] = []
+    try:
+        profiles = pick_mother_candidates(settings, db, preferred=f"ws:{wid}")
+    except Exception as exc:
+        profiles = []
+        errors.append(str(exc))
+    deadline = time.monotonic() + 12.0
+    while profiles:
+        pending: list[str] = []
+        for name in profiles:
+            try:
+                _sync_mother_snapshot(name, settings, db, router=router, _relogin_on_401=False,
+                                      _removed_member=(email, user_id))
+                return
+            except ProtocolError as exc:
+                if exc.code == "member_removal_pending":
+                    pending.append(name)
+                else:
+                    errors.append(f"{name}: {exc}")
+            except Exception as exc:
+                errors.append(f"{name}: {exc}")
+        if not pending:
+            break
+        if time.monotonic() >= deadline:
+            errors.append("上游成员列表仍包含被移除成员，请稍后同步")
+            break
+        time.sleep(0.5)
+        profiles = pending
+    raise ProtocolError("成员已踢出，入口已删除，但使用剩余入口刷新失败: " + "；".join(errors),
+                        code="member_refresh_failed", retryable=False)
+
+
 def mother_kick_member(
     profile_name: str,
     target_user_or_email: str,
@@ -1523,7 +1592,20 @@ def mother_kick_member(
     router: ProxyHealthRouter | None = None,
     db: AccountDB | None = None,
 ) -> dict[str, Any]:
-    """Remove a non-mother member from Mother's workspace (strictly blocks kicking protected Mothers)."""
+    """Remove a member, retire its workspace entry and refresh through a remaining member."""
+    prof = _require_mother_profile(profile_name, settings)
+    with _workspace_operation_lock(settings, prof):
+        return _mother_kick_member(profile_name, target_user_or_email, settings, router=router, db=db)
+
+
+def _mother_kick_member(
+    profile_name: str,
+    target_user_or_email: str,
+    settings: Settings,
+    *,
+    router: ProxyHealthRouter | None = None,
+    db: AccountDB | None = None,
+) -> dict[str, Any]:
     prof = _require_mother_profile(profile_name, settings)
     protected_emails, protected_uids = _mother_identities(settings, db=db)
     client = Client(profile=prof, router=router)
@@ -1541,6 +1623,8 @@ def mother_kick_member(
             raise ProtocolError(f"未在母号 {profile_name} 找到成员: {needle}", code="member_not_found")
         t_email = str(target.get("email") or "").strip().casefold()
         t_uid = str(target.get("user_id") or target.get("id") or "").strip()
+        if not t_uid:
+            raise ProtocolError("成员缺少 user_id，无法踢出", code="missing_user_id", retryable=False)
         if (t_email and t_email in protected_emails) or (t_uid and t_uid in protected_uids):
             raise ProtocolError(f"禁止移除受保护母号账号: {t_email or t_uid}", code="protected_mother", retryable=False)
         wid = str(client.account_id or prof.get("account_id") or "").strip()
@@ -1560,12 +1644,12 @@ def mother_kick_member(
                     code="last_owner_protected",
                     retryable=False,
                 )
-        api.remove_member(t_uid)
-        if db is not None and t_email and wid:
-            try:
-                db.upsert_seat_credential(t_email, wid, seat_status="kicked")
-            except Exception:
-                pass
+        result = api.remove_member(t_uid)
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise ProtocolError("上游未确认踢出成功，已保留成员及入口", code="member_removal_rejected")
+        if db is not None:
+            _remove_kicked_member_entries(settings, db, wid, t_email, t_uid)
+            _refresh_after_member_kick(settings, db, wid, t_email, t_uid, router)
         return {"ok": True, "removed_email": t_email, "removed_user_id": t_uid, "workspace_id": wid}
     finally:
         try:
