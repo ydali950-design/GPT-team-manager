@@ -62,6 +62,7 @@ from teamctl.vendor.oauth_protocol import CodexOAuthResult
 from .team_bridge import (
     build_workspaces_summary,
     delete_mothers,
+    delete_pool_accounts,
     import_mothers_text,
     list_configured_mothers,
     mother_clear_pending_invites,
@@ -894,9 +895,8 @@ def create_app(
         ids = [str(i).strip() for i in (body.get("ids") or []) if str(i).strip()]
         if not ids:
             return jsonify({"ok": False, "error": "请选择要删除的账号"}), 400
-        deleted = store.delete_accounts(ids, skip_running=True)
-        skipped_running = max(0, len(ids) - deleted)
-        return jsonify({"ok": True, "deleted": deleted, "skipped_running": skipped_running, "stats": store.stats()})
+        result = delete_pool_accounts(ids, settings, store)
+        return jsonify({**result, "stats": store.stats()})
 
     @app.route("/api/accounts/protect", methods=["POST"])
     def api_protect_accounts():

@@ -767,6 +767,51 @@ def delete_mothers(profiles: list[str], settings: Settings, db: AccountDB, *, de
         return _delete_mothers(profiles, settings, db, delete_account=delete_account)
 
 
+def _mother_emails(accounts: dict[str, Any], db: AccountDB) -> dict[str, str]:
+    snapshots = {s["profile"]: s for s in db.list_mother_snapshots()}
+    return {
+        name: str(prof.get("email") or jwtinfo.decode(str(prof.get("authorization") or "")).get("email")
+                  or snapshots.get(name, {}).get("email") or "").strip().casefold()
+        for name, prof in accounts.items() if isinstance(prof, dict)
+    }
+
+
+def delete_pool_accounts(account_ids: list[str], settings: Settings, db: AccountDB) -> dict[str, Any]:
+    # Keep eligibility and both local pools stable while removing the same identity.
+    with team_config._CONFIG_LOCK, db._write_lock:
+        data = team_config.load_all()
+        accounts = data.get("accounts") if isinstance(data.get("accounts"), dict) else {}
+        emails = _mother_emails(accounts, db)
+        rows = db.list_accounts_by_ids(account_ids)
+        removable: list[dict[str, Any]] = []
+        skipped_running = skipped_protected = 0
+        for row in rows:
+            email = str(row.get("email") or "").strip().casefold()
+            related = [name for name, value in emails.items() if email and value == email]
+            if row.get("is_protected") or any(bool(accounts[name].get("protected", True)) for name in related):
+                skipped_protected += 1
+            elif row.get("status") == "running":
+                skipped_running += 1
+            else:
+                removable.append(row)
+        deleted = db.delete_accounts([row["id"] for row in removable], skip_running=True)
+        deleted_rows = [row for row in removable if db.get_account(row["id"]) is None]
+        deleted_emails = {str(row["email"]).strip().casefold() for row in deleted_rows}
+        profiles = [name for name, email in emails.items() if email in deleted_emails]
+        result = _delete_mothers(profiles, settings, db, delete_account=False)
+        # Remove any stale snapshot whose configuration entry was already absent.
+        for snapshot in db.list_mother_snapshots():
+            if snapshot["profile"] not in accounts and str(snapshot.get("email") or "").strip().casefold() in deleted_emails:
+                db.delete_mother_snapshot(snapshot["profile"])
+        if deleted:
+            db.notify_change()
+        return {
+            "ok": True, "deleted": deleted, "deleted_ids": [row["id"] for row in deleted_rows],
+            "deleted_profiles": result["deleted"], "skipped_running": skipped_running,
+            "skipped_protected": skipped_protected,
+        }
+
+
 def _delete_mothers(profiles: list[str], settings: Settings, db: AccountDB, *, delete_account: bool) -> dict[str, Any]:
     data = team_config.load_all()
     accounts = data.get("accounts") if isinstance(data.get("accounts"), dict) else {}
@@ -774,12 +819,7 @@ def _delete_mothers(profiles: list[str], settings: Settings, db: AccountDB, *, d
     skipped_protected: list[str] = []
     skipped_running: list[str] = []
     deleted_wids: set[str] = set()
-    snapshots = {s["profile"]: s for s in db.list_mother_snapshots()}
-    emails = {
-        name: str(prof.get("email") or jwtinfo.decode(str(prof.get("authorization") or "")).get("email")
-                  or snapshots.get(name, {}).get("email") or "").strip().casefold()
-        for name, prof in accounts.items() if isinstance(prof, dict)
-    }
+    emails = _mother_emails(accounts, db)
     for p in profiles:
         prof = accounts.get(p)
         if not isinstance(prof, dict):

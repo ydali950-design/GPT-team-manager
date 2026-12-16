@@ -782,3 +782,54 @@ test("empty matrix state keeps its idle text and muted styling", () => {
   assert.equal(h.pill.innerHTML, '<span class="dot"></span>矩阵空闲');
   assert.equal(h.stop.hidden, true);
 });
+
+function accountDeleteHarness() {
+  const h = harness();
+  const batch = button("删除已选"), rows = button("");
+  h.elements.set("#btnDeleteSelected", batch);
+  h.elements.set("#accountsTbody", rows);
+  h.state.selectedIds = new Set(["removed", "running", "protected"]);
+  vm.runInContext([
+    section("  async function deleteAccountIds(", "  async function runBatch("),
+    section('    $("#btnDeleteSelected")?.addEventListener', "    // Table select all & row clicks"),
+    section('    $("#accountsTbody")?.addEventListener("click"', "    // Reveal modal copy buttons"),
+  ].join("\n"), h.context);
+  return { ...h, deleteBatch: batch, accountRows: rows };
+}
+
+for (const action of ["single", "batch"]) {
+  test(`${action} account deletion refreshes both pools and reports protected/running skips`, async () => {
+    const h = accountDeleteHarness();
+    const rowButton = button("删除", { "data-act": "delete-one", "data-id": "removed" });
+    const operation = action === "single" ? h.accountRows.click(rowButton) : h.deleteBatch.click();
+    await tick();
+    assert.equal(h.pending[0].url, "/api/accounts/delete");
+    assert.deepEqual(JSON.parse(h.pending[0].init.body).ids, action === "single" ? ["removed"] : ["removed", "running", "protected"]);
+    h.reply(0, { ok: true, deleted: 1, deleted_ids: ["removed"], deleted_profiles: ["entry-a", "entry-b"], skipped_running: 1, skipped_protected: 1 });
+    await tick();
+    assert.deepEqual([...h.state.selectedIds], ["running", "protected"]);
+    assert.match(h.toasts.at(-1).message, /同步删除 2 个工作空间入口/);
+    assert.match(h.toasts.at(-1).message, /运行中 1 个、受保护 1 个/);
+    assert.equal(h.toasts.at(-1).type, "err");
+    h.reply(1, { accounts: [{ id: "running" }], mothers: [{ profile: "remaining" }], workspaces: [{ account_id: "space" }] });
+    await operation;
+    assert.equal(h.state.mothers[0].profile, "remaining");
+    assert.equal(h.state.accounts[0].id, "running");
+  });
+}
+
+test("account deletion cancellation or failure preserves the current selection and pools", async () => {
+  const h = accountDeleteHarness();
+  h.context.uiConfirm = async () => false;
+  await h.deleteBatch.click();
+  assert.equal(h.pending.length, 0);
+  h.context.uiConfirm = async () => true;
+  const operation = h.deleteBatch.click();
+  await tick();
+  h.reply(0, { ok: false, error: "删除失败" }, 500);
+  await operation;
+  assert.deepEqual([...h.state.selectedIds], ["removed", "running", "protected"]);
+  assert.equal(h.applied.length, 0);
+  assert.equal(h.toasts.at(-1).type, "err");
+  assert.equal(h.pending.length, 1);
+});

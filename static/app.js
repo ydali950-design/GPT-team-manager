@@ -1024,6 +1024,21 @@
     return [];
   }
 
+  async function deleteAccountIds(ids) {
+    if (!ids.length || !(await uiConfirm(
+      `确认删除 ${ids.length} 个账户，并同步删除这些账户在工作空间池的全部入口？受保护和运行中账户将跳过。此操作不踢出远端空间成员。`,
+      "删除账户", true,
+    ))) return;
+    const res = await api("/api/accounts/delete", { method: "POST", body: { ids } });
+    for (const id of res.deleted_ids || []) state.selectedIds.delete(id);
+    const skipped = [];
+    if (res.skipped_running) skipped.push(`运行中 ${res.skipped_running} 个`);
+    if (res.skipped_protected) skipped.push(`受保护 ${res.skipped_protected} 个`);
+    const summary = `已删除 ${res.deleted || 0} 个账户，同步删除 ${res.deleted_profiles?.length || 0} 个工作空间入口`;
+    showToast(summary + (skipped.length ? `；已跳过：${skipped.join("、")}` : ""), skipped.length ? "err" : "ok");
+    await fetchState();
+  }
+
   async function runBatch(mode) {
     const ids = selectedOrFilteredIds();
     const body = {
@@ -1917,13 +1932,8 @@
 
     $("#btnDeleteSelected")?.addEventListener("click", async () => {
       const ids = Array.from(state.selectedIds);
-      if (!ids.length || !(await uiConfirm(`确定删除选中的 ${ids.length} 个子号吗？`, "批量删除账号", true))) return;
       try {
-        const res = await api("/api/accounts/delete", { method: "POST", body: { ids } });
-        state.selectedIds.clear();
-        const extra = res.skipped_running ? `（跳过 ${res.skipped_running} 个运行中账号）` : "";
-        showToast(`已删除 ${res.deleted || 0} 个子号${extra}`);
-        await fetchState();
+        await deleteAccountIds(ids);
       } catch (err) {
         showToast(err.message, "err");
       }
@@ -2021,10 +2031,7 @@
           await fetchState();
         } else if (act === "delete-one") {
           state.openMoreId = null;
-          if (!(await uiConfirm("确认删除该账号？", "删除账号", true))) return;
-          await api("/api/accounts/delete", { method: "POST", body: { ids: [id] } });
-          state.selectedIds.delete(id);
-          await fetchState();
+          await deleteAccountIds([id]);
         } else if (act === "single-sub2") {
           state.openMoreId = null;
           await pushAccountIdsToSub2([id]);
