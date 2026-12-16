@@ -5,6 +5,7 @@
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
   const state = {
+    activeTab: "workbench",
     filter: "all",
     search: "",
     workspaceFilter: "",
@@ -46,6 +47,55 @@
 
   const { esc, showToast, copyText, api, uiConfirm, uiPrompt } = window.TeamUI;
 
+  const renderedHtml = new WeakMap();
+  const renderedRows = new WeakMap();
+
+  function setProperty(el, name, value) {
+    if (el && el[name] !== value) el[name] = value;
+  }
+
+  function setHtml(el, html) {
+    if (el && renderedHtml.get(el) !== html) {
+      el.innerHTML = html;
+      renderedHtml.set(el, html);
+    }
+  }
+
+  // Compare rendered output, including local selection, menus and quota countdowns.
+  // Keep unchanged nodes (and their in-flight button state) attached to the DOM.
+  function renderKeyedHtml(container, rows, emptyHtml = "") {
+    if (!rows.length) {
+      setHtml(container, emptyHtml);
+      renderedRows.delete(container);
+      return;
+    }
+    let previous = renderedRows.get(container);
+    if (!previous) {
+      container.textContent = "";
+      renderedHtml.delete(container);
+      previous = new Map();
+    }
+    const keys = new Set(rows.map(([key]) => key));
+    for (const [key, row] of previous) {
+      if (!keys.has(key)) row.node.remove();
+    }
+    const next = new Map();
+    rows.forEach(([key, html], index) => {
+      let row = previous.get(key);
+      if (!row || row.html !== html) {
+        const template = document.createElement("template");
+        template.innerHTML = html;
+        const node = template.content.firstElementChild;
+        if (row) container.replaceChild(node, row.node);
+        row = { html, node };
+      }
+      const current = container.children[index] || null;
+      if (row.node !== current) container.insertBefore(row.node, current);
+      next.set(key, row);
+    });
+    renderedRows.set(container, next);
+  }
+
   function fmtTs(ts) {
     if (!ts) return "-";
     try {
@@ -85,14 +135,14 @@
           btn.dataset.syncLabel = btn.textContent;
           btn.dataset.syncDisabled = btn.disabled ? "1" : "0";
         }
-        btn.disabled = true;
+        setProperty(btn, "disabled", true);
         const isTarget = !targets || targets.includes(btn.getAttribute("data-m-prof"))
           || (request?.account_id && btn.getAttribute("data-m-ws") === request.account_id)
           || (request?.profiles && btn.getAttribute("data-mbatch") === "sync");
-        btn.textContent = isTarget ? "同步中..." : btn.dataset.syncLabel;
+        setProperty(btn, "textContent", isTarget ? "同步中..." : btn.dataset.syncLabel);
       } else if (btn.dataset.syncLabel !== undefined) {
-        btn.textContent = btn.dataset.syncLabel;
-        btn.disabled = btn.dataset.syncDisabled === "1";
+        setProperty(btn, "textContent", btn.dataset.syncLabel);
+        setProperty(btn, "disabled", btn.dataset.syncDisabled === "1");
         delete btn.dataset.syncLabel;
         delete btn.dataset.syncDisabled;
       }
@@ -146,9 +196,9 @@
       for (const m of mothers) {
         opts.push(`<option value="${esc(m.profile)}">🔑 ${esc(m.profile)} · ${esc(m.email || "未绑定邮箱")}</option>`);
       }
-      sel.innerHTML = opts.join("");
+      setHtml(sel, opts.join(""));
       if (Array.from(sel.options).some((o) => o.value === cur)) {
-        sel.value = cur;
+        setProperty(sel, "value", cur);
       }
     }
 
@@ -161,12 +211,13 @@
         const name = w.alias ? `${w.alias} (${w.short_id})` : w.short_id;
         wsOpts.push(`<option value="${esc(w.account_id)}">📁 ${esc(name)} · ${w.seats_used}/${w.seats_entitled || "?"}</option>`);
       }
-      wsSel.innerHTML = wsOpts.join("");
-      wsSel.value = Array.from(wsSel.options).some((o) => o.value === curWs) ? curWs : "";
+      setHtml(wsSel, wsOpts.join(""));
+      setProperty(wsSel, "value", Array.from(wsSel.options).some((o) => o.value === curWs) ? curWs : "");
     }
   }
 
   function renderMothers() {
+    if (state.activeTab !== "workbench") return;
     const grid = $("#mothersGrid");
     if (!grid) return;
     const mothers = state.mothers || [];
@@ -180,15 +231,15 @@
       const mCnt = mothers.length;
       const free = Number(wsStats.seats_free || 0);
       const ent = Number(wsStats.seats_entitled || 0);
-      summaryEl.textContent = `工作空间 ${wCnt} 个 · 登录入口 ${mCnt} 个 · 真实空余席位 ${free}${ent ? ` / ${ent}` : ""}（点击下方空间卡片可筛选该空间账号）`;
+      setProperty(summaryEl, "textContent", `工作空间 ${wCnt} 个 · 登录入口 ${mCnt} 个 · 真实空余席位 ${free}${ent ? ` / ${ent}` : ""}（点击下方空间卡片可筛选该空间账号）`);
     }
 
     if (!workspaces.length && !mothers.length) {
-      grid.innerHTML = `<div class="muted-note">尚未配置工作空间入口，请点击右上角「+ 添加空间入口」或到「工作空间池」批量导入</div>`;
+      renderKeyedHtml(grid, [], `<div class="muted-note">尚未配置工作空间入口，请点击右上角「+ 添加空间入口」或到「工作空间池」批量导入</div>`);
       return;
     }
 
-    grid.innerHTML = workspaces
+    renderKeyedHtml(grid, workspaces
       .map((w) => {
         const used = Number(w.seats_used || 0);
         const ent = Number(w.seats_entitled || 0);
@@ -203,7 +254,7 @@
           ? `<span class="ws-alias-tag">${esc(w.alias)}</span><span class="ws-id-mono">${esc(w.short_id)}</span>`
           : `<span class="ws-id-mono">${esc(w.account_id ? w.short_id : w.primary_profile)}</span>`;
         const seatTxt = ent > 0 ? `<b>${used}</b> / ${ent} (余 <b class="${free > 0 ? "good" : ""}">${free}</b>)` : `已用 <b>${used}</b> / ?`;
-        return `
+        return [w.group_key, `
         <div class="ws-chip ${isActive ? "active" : ""}" data-ws-pick="${esc(w.account_id || "")}" title="点击筛选 Workspace ${esc(w.account_id || w.primary_profile)} 下的账号">
           <div class="ws-chip-top">
             <div class="ws-chip-title">${titleHtml}</div>
@@ -220,9 +271,8 @@
             ${w.primary_profile ? `<button class="btn xs" data-m-act="members" data-m-prof="${esc(w.primary_profile)}">👥 成员 (${w.member_count || 0})</button>` : ""}
             ${w.account_id ? `<button class="btn xs ghost" data-ws-alias-edit="${esc(w.account_id)}">✏ 备注</button>` : ""}
           </div>
-        </div>`;
-      })
-      .join("");
+        </div>`];
+      }));
     updateMotherSyncButtons();
   }
 
@@ -257,19 +307,19 @@
     };
     for (const [id, val] of Object.entries(map)) {
       const el = document.getElementById(id);
-      if (el) el.textContent = String(val);
+      setProperty(el, "textContent", String(val));
     }
 
     const b = state.batch || {};
     const active = Boolean(b.active);
     const stopBtn = $("#btnStopBatch");
     const banner = $("#batchBanner");
-    if (stopBtn) stopBtn.hidden = !active;
-    if (banner) banner.hidden = !active;
+    setProperty(stopBtn, "hidden", !active);
+    setProperty(banner, "hidden", !active);
     if (active) {
       const prog = `${b.completed || 0}/${b.total || 0}`;
-      $("#batchProgress").textContent = prog;
-      $("#batchBannerText").textContent = `批量 [${b.mode}] 执行中: ${prog} (成功 ${b.succeeded || 0} / 失败 ${b.failed || 0})`;
+      setProperty($("#batchProgress"), "textContent", prog);
+      setProperty($("#batchBannerText"), "textContent", `批量 [${b.mode}] 执行中: ${prog} (成功 ${b.succeeded || 0} / 失败 ${b.failed || 0})`);
     }
   }
 
@@ -349,48 +399,49 @@
   }
 
   function renderMatrix() {
+    if (state.activeTab !== "workbench") return;
     const mx = state.matrix || {};
     const mStats = state.matrixStats || {};
     const rows = state.matrixCredentials || [];
 
     const cntBadge = $("#cntMatrixBadge");
-    if (cntBadge) cntBadge.textContent = String(mStats.active ?? rows.length);
+    setProperty(cntBadge, "textContent", String(mStats.active ?? rows.length));
 
     const mxPill = $("#matrixStatusPill");
     const stopMxBtn = $("#btnStopMatrix");
-    if (stopMxBtn) stopMxBtn.hidden = !mx.active;
+    setProperty(stopMxBtn, "hidden", !mx.active);
     if (mxPill) {
       const cls = mx.active || mx.phase === "stopped" ? "warn" : mx.last_error ? "err" : mx.last_summary ? "ok" : "muted";
-      mxPill.className = `pill ${cls}`;
+      setProperty(mxPill, "className", `pill ${cls}`);
       const txt = mx.active ? mx.message || "矩阵执行中..." : mx.last_error || mx.last_summary || "矩阵空闲";
-      mxPill.innerHTML = `<span class="dot"></span>${esc(txt)}`;
+      setHtml(mxPill, `<span class="dot"></span>${esc(txt)}`);
     }
 
     const isMatrix = state.childView === "matrix";
     const accWrap = $("#accountsTableWrap");
     const mxWrap = $("#matrixTableWrap");
     const mxTools = $("#matrixToolbarBtns");
-    if (accWrap) accWrap.hidden = isMatrix;
-    if (mxWrap) mxWrap.hidden = !isMatrix;
-    if (mxTools) mxTools.hidden = !isMatrix;
+    setProperty(accWrap, "hidden", isMatrix);
+    setProperty(mxWrap, "hidden", !isMatrix);
+    setProperty(mxTools, "hidden", !isMatrix);
 
     if (!isMatrix) return;
-    $("#tableCountText").textContent = `共 ${rows.length} 条矩阵凭证（已拿 OAuth ${mStats.with_oauth || 0} · 异常 ${mStats.abnormal || 0}）`;
+    setProperty($("#tableCountText"), "textContent", `共 ${rows.length} 条矩阵凭证（已拿 OAuth ${mStats.with_oauth || 0} · 异常 ${mStats.abnormal || 0}）`);
 
     const chkAllMx = $("#chkSelectAllMatrix");
     if (chkAllMx) {
-      chkAllMx.checked = rows.length > 0 && rows.every((r) => state.selectedMatrixIds.has(r.id));
+      setProperty(chkAllMx, "checked", rows.length > 0 && rows.every((r) => state.selectedMatrixIds.has(r.id)));
     }
 
     const tbody = $("#matrixTbody");
     if (!tbody) return;
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">暂无矩阵凭证，可先导入账号并点击「🚀 一键最大化凭证」</td></tr>`;
+      renderKeyedHtml(tbody, [], `<tr><td colspan="6" class="empty-cell">暂无矩阵凭证，可先导入账号并点击「🚀 一键最大化凭证」</td></tr>`);
       return;
     }
 
     const wsMap = new Map((state.workspaces || []).map((w) => [w.account_id, w]));
-    tbody.innerHTML = rows
+    renderKeyedHtml(tbody, rows
       .map((r) => {
         const checked = state.selectedMatrixIds.has(r.id) ? "checked" : "";
         const ws = wsMap.get(r.workspace_id) || {};
@@ -402,7 +453,7 @@
           : r.sub2_error
           ? `<span class="tag warn" title="${esc(r.sub2_error)}">Sub2 失败</span>`
           : "";
-        return `
+        return [r.id, `
         <tr data-mx-id="${esc(r.id)}">
           <td><input class="row-mx-chk" type="checkbox" value="${esc(r.id)}" ${checked}></td>
           <td>
@@ -431,30 +482,29 @@
               <button class="btn xs" data-mx-act="export-one" data-mx-id="${esc(r.id)}" ${r.has_oauth ? "" : "disabled"}>导出</button>
             </div>
           </td>
-        </tr>`;
-      })
-      .join("");
+        </tr>`];
+      }));
   }
 
   function renderAccounts() {
-    if (state.childView === "matrix") {
-      renderMatrix();
-      return;
-    }
+    if (state.activeTab !== "workbench") return;
+    // Matrix status/stop controls also belong to the account view.
+    renderMatrix();
+    updateSelectionUI();
+    if (state.childView === "matrix") return;
     const tbody = $("#accountsTbody");
     if (!tbody) return;
     const rows = state.accounts || [];
-    $("#tableCountText").textContent = `共 ${rows.length} 个账号`;
-    updateSelectionUI();
+    setProperty($("#tableCountText"), "textContent", `共 ${rows.length} 个账号`);
 
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">当前筛选下暂无账号，可点击左上角「+ 导入账号 (账密2FA)」导入</td></tr>`;
+      renderKeyedHtml(tbody, [], `<tr><td colspan="6" class="empty-cell">当前筛选下暂无账号，可点击左上角「+ 导入账号 (账密2FA)」导入</td></tr>`);
       return;
     }
 
     const wsMap = new Map((state.workspaces || []).map((w) => [w.account_id, w]));
 
-    tbody.innerHTML = rows
+    renderKeyedHtml(tbody, rows
       .map((a) => {
         const checked = state.selectedIds.has(a.id) ? "checked" : "";
         const st = a.status || "pending";
@@ -514,7 +564,7 @@
 
         const quotaCell = renderAccountMultiQuotaHtml(a);
 
-        return `
+        return [a.id, `
         <tr data-id="${esc(a.id)}">
           <td><input type="checkbox" class="row-chk" data-id="${esc(a.id)}" ${checked}></td>
           <td>
@@ -560,9 +610,8 @@
               }
             </div>
           </td>
-        </tr>`;
-      })
-      .join("");
+        </tr>`];
+      }));
   }
 
   function filterMothersList(mothers) {
@@ -665,7 +714,8 @@
     const wsStats = state.workspaceStats || {};
 
     const tabCnt = $("#tabMotherCnt");
-    if (tabCnt) tabCnt.textContent = String(wsStats.workspace_count || mothers.length);
+    setProperty(tabCnt, "textContent", String(wsStats.workspace_count || mothers.length));
+    if (state.activeTab !== "mothers") return;
 
     const statMap = {
       mStatTotal: wsStats.workspace_count ?? workspaces.length,
@@ -681,7 +731,7 @@
     };
     for (const [id, v] of Object.entries(statMap)) {
       const el = document.getElementById(id);
-      if (el) el.textContent = String(v);
+      setProperty(el, "textContent", String(v));
     }
 
     const filtered = filterMothersList(mothers);
@@ -689,24 +739,24 @@
     const selHint = $("#motherSelectedHint");
     const selCntEl = $("#mSelCount");
     if (selHint && selCntEl) {
-      selCntEl.textContent = String(state.selectedMothers.size);
-      selHint.hidden = state.selectedMothers.size === 0;
+      setProperty(selCntEl, "textContent", String(state.selectedMothers.size));
+      setProperty(selHint, "hidden", state.selectedMothers.size === 0);
     }
 
     const isGrouped = (state.motherView || "grouped") === "grouped";
     const groupWrap = $("#workspacesGroupWrap");
     const flatWrap = $("#mothersFlatWrap");
-    if (groupWrap) groupWrap.hidden = !isGrouped;
-    if (flatWrap) flatWrap.hidden = isGrouped;
+    setProperty(groupWrap, "hidden", !isGrouped);
+    setProperty(flatWrap, "hidden", isGrouped);
 
     if (isGrouped && groupWrap) {
       const matchedWs = workspaces
         .map((w) => ({ ...w, mothers: (w.mothers || []).filter((m) => filteredSet.has(m.profile)) }))
         .filter((w) => w.mothers.length > 0);
       if (!matchedWs.length) {
-        groupWrap.innerHTML = `<div class="card empty-cell">暂无匹配的工作空间或母号，点击「+ 批量导入母号」或「+ 添加单个母号」</div>`;
+        renderKeyedHtml(groupWrap, [], `<div class="card empty-cell">暂无匹配的工作空间或母号，点击「+ 批量导入母号」或「+ 添加单个母号」</div>`);
       } else {
-        groupWrap.innerHTML = matchedWs
+        renderKeyedHtml(groupWrap, matchedWs
           .map((w) => {
             const profs = w.mothers.map((m) => m.profile);
             const allChecked = profs.length > 0 && profs.every((p) => state.selectedMothers.has(p));
@@ -727,7 +777,7 @@
               ? `${w.alias ? `<span class="ws-alias-tag">${esc(w.alias)}</span>` : ""}<span class="ws-id-mono">${esc(w.account_id)}</span>`
               : `<span class="tag warn">待发现 Workspace ID</span>`;
 
-            return `
+            return [w.group_key, `
             <div class="ws-group-card" data-ws-group="${esc(w.group_key)}">
               <div class="ws-group-head">
                 <div class="ws-group-left">
@@ -763,27 +813,26 @@
                   </tbody>
                 </table>
               </div>
-            </div>`;
-          })
-          .join("");
+            </div>`];
+          }));
       }
       updateMotherSyncButtons();
       return;
     }
 
     const metaCnt = $("#motherTableCount");
-    if (metaCnt) metaCnt.textContent = `共 ${filtered.length} 个母号（总计 ${mothers.length} 个 · ${wsStats.workspace_count || 0} 个工作空间）`;
+    setProperty(metaCnt, "textContent", `共 ${filtered.length} 个母号（总计 ${mothers.length} 个 · ${wsStats.workspace_count || 0} 个工作空间）`);
     const chkAllM = $("#chkSelectAllMothers");
     if (chkAllM) {
-      chkAllM.checked = filtered.length > 0 && filtered.every((m) => state.selectedMothers.has(m.profile));
+      setProperty(chkAllM, "checked", filtered.length > 0 && filtered.every((m) => state.selectedMothers.has(m.profile)));
     }
     const tbody = $("#mothersTbody");
     if (!tbody) return;
     if (!filtered.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">暂无匹配的母号，点击「+ 批量导入母号」或「+ 添加单个母号」</td></tr>`;
+      renderKeyedHtml(tbody, [], `<tr><td colspan="7" class="empty-cell">暂无匹配的母号，点击「+ 批量导入母号」或「+ 添加单个母号」</td></tr>`);
       return;
     }
-    tbody.innerHTML = renderMotherRowsHtml(filtered, false);
+    renderKeyedHtml(tbody, filtered.map((m) => [m.profile, renderMotherRowsHtml([m], false)]));
     updateMotherSyncButtons();
   }
 
@@ -793,7 +842,7 @@
     const running = Boolean(am.running_cycle);
     const badge = $("#autoManageBadge");
     if (badge) {
-      badge.className = `pill ${enabled ? (running ? "warn" : "ok") : running ? "warn" : "muted"}`;
+      setProperty(badge, "className", `pill ${enabled ? (running ? "warn" : "ok") : running ? "warn" : "muted"}`);
       const lbl = enabled
         ? running
           ? "自动巡检中"
@@ -801,11 +850,12 @@
         : running
         ? "自动管理: 关 (收尾中)"
         : "自动管理: 关";
-      badge.innerHTML = `<span class="dot"></span>${lbl}`;
+      setHtml(badge, `<span class="dot"></span>${lbl}`);
     }
+    if (state.activeTab !== "settings") return;
     const pill = $("#autoManageSummaryPill");
     if (pill) {
-      pill.className = `pill ${enabled ? (running ? "warn" : "ok") : running ? "warn" : "muted"}`;
+      setProperty(pill, "className", `pill ${enabled ? (running ? "warn" : "ok") : running ? "warn" : "muted"}`);
       const tail = am.last_summary ? ` · ${am.last_summary}` : "";
       const when = am.last_run_at ? ` · ${fmtTs(am.last_run_at)}` : "";
       const ptxt = enabled
@@ -815,12 +865,12 @@
         : running
         ? "已暂停（当前轮收尾中...）"
         : `已关闭${esc(when)}${esc(tail)}`;
-      pill.innerHTML = `<span class="dot"></span>${ptxt}`;
+      setHtml(pill, `<span class="dot"></span>${ptxt}`);
     }
     const pre = $("#autoManageEventsPre");
     if (pre) {
       const ev = am.events || [];
-      if (ev.length) {
+      if (ev.length && pre.textContent !== ev.join("\n")) {
         pre.textContent = ev.join("\n");
         pre.scrollTop = pre.scrollHeight;
       }
@@ -833,22 +883,23 @@
     const badge = $("#proxyBadge");
     if (badge) {
       if (proxies.length) {
-        badge.className = `pill ${healthy > 0 ? "ok" : "err"}`;
-        badge.innerHTML = `<span class="dot"></span>智能路由 ${healthy}/${proxies.length}`;
+        setProperty(badge, "className", `pill ${healthy > 0 ? "ok" : "err"}`);
+        setHtml(badge, `<span class="dot"></span>智能路由 ${healthy}/${proxies.length}`);
       } else {
         const st = state.proxyChainStatus || {};
-        badge.className = `pill ${st.running ? "ok" : "muted"}`;
-        badge.innerHTML = `<span class="dot"></span>${st.running ? `代理链 ${st.active_count || 0}口` : "直连模式"}`;
+        setProperty(badge, "className", `pill ${st.running ? "ok" : "muted"}`);
+        setHtml(badge, `<span class="dot"></span>${st.running ? `代理链 ${st.active_count || 0}口` : "直连模式"}`);
       }
     }
+    if (state.activeTab !== "settings") return;
     const pBadge = $("#proxyHealthBadge");
     if (pBadge) {
-      pBadge.className = `pill ${proxies.length ? (healthy > 0 ? "ok" : "err") : "muted"}`;
-      pBadge.innerHTML = `<span class="dot"></span>${proxies.length ? `智能路由 ${healthy}/${proxies.length} 健康` : "直连模式（未配代理）"}`;
+      setProperty(pBadge, "className", `pill ${proxies.length ? (healthy > 0 ? "ok" : "err") : "muted"}`);
+      setHtml(pBadge, `<span class="dot"></span>${proxies.length ? `智能路由 ${healthy}/${proxies.length} 健康` : "直连模式（未配代理）"}`);
     }
     const grid = $("#proxyNodesGrid");
     if (grid) {
-      grid.innerHTML = proxies.length
+      setHtml(grid, proxies.length
         ? proxies
             .map(
               (p) => `
@@ -861,7 +912,19 @@
           </div>`
             )
             .join("")
-        : `<div class="muted-note">尚未配置代理池，当前使用直连网络</div>`;
+        : `<div class="muted-note">尚未配置代理池，当前使用直连网络</div>`);
+    }
+  }
+
+  function renderVisibleState() {
+    // These renderers keep topbar badges current, but skip hidden panel bodies.
+    renderMotherList();
+    renderAutoManage();
+    renderProxies();
+    if (state.activeTab === "workbench") {
+      renderMothers();
+      renderStats();
+      renderAccounts();
     }
   }
 
@@ -896,24 +959,17 @@
 
     const smsBadge = $("#smsBadge");
     if (smsBadge) {
-      smsBadge.className = `pill ${data.sms_configured ? "ok" : "muted"}`;
-      smsBadge.innerHTML = `<span class="dot"></span>${data.sms_configured ? "接码机已配" : "接码机未配"}`;
+      setProperty(smsBadge, "className", `pill ${data.sms_configured ? "ok" : "muted"}`);
+      setHtml(smsBadge, `<span class="dot"></span>${data.sms_configured ? "接码机已配" : "接码机未配"}`);
     }
     const sub2Badge = $("#sub2Badge");
     if (sub2Badge) {
-      sub2Badge.className = `pill ${data.sub2_configured ? "ok" : "muted"}`;
-      sub2Badge.innerHTML = `<span class="dot"></span>${data.sub2_configured ? "Sub2API 已配" : "Sub2API 未配"}`;
+      setProperty(sub2Badge, "className", `pill ${data.sub2_configured ? "ok" : "muted"}`);
+      setHtml(sub2Badge, `<span class="dot"></span>${data.sub2_configured ? "Sub2API 已配" : "Sub2API 未配"}`);
     }
-    if (_rafRenderId) cancelAnimationFrame(_rafRenderId);
-    _rafRenderId = requestAnimationFrame(() => {
+    if (!_rafRenderId) _rafRenderId = requestAnimationFrame(() => {
       _rafRenderId = 0;
-      renderMothers();
-      renderMotherList();
-      renderAutoManage();
-      renderProxies();
-      renderStats();
-      renderMatrix();
-      renderAccounts();
+      renderVisibleState();
     });
 
     if (state.logsId && $("#logsModal") && !$("#logsModal").hidden) {
@@ -963,8 +1019,8 @@
       clearInterval(state.fallbackTimer);
       state.fallbackTimer = null;
       if (badge) {
-        badge.className = "pill ok";
-        badge.innerHTML = `<span class="dot"></span>实时连接`;
+        setProperty(badge, "className", "pill ok");
+        setHtml(badge, `<span class="dot"></span>实时连接`);
       }
     };
     es.addEventListener("state", (ev) => {
@@ -986,8 +1042,8 @@
       } catch (_) {}
       state.sse = null;
       if (badge) {
-        badge.className = "pill warn";
-        badge.innerHTML = `<span class="dot"></span>重连中 · 定时刷新`;
+        setProperty(badge, "className", "pill warn");
+        setHtml(badge, `<span class="dot"></span>重连中 · 定时刷新`);
       }
       fetchState().catch(() => {});
       if (!state.fallbackTimer) {
@@ -1004,18 +1060,18 @@
     const delBtn = $("#btnDeleteSelected");
     const protBtn = $("#btnProtectSelected");
     const unprotBtn = $("#btnUnprotectSelected");
-    if (hint) hint.hidden = cnt === 0;
-    if ($("#selCountText")) $("#selCountText").textContent = String(cnt);
-    if ($("#selectionActionBar")) $("#selectionActionBar").hidden = cnt === 0 || state.childView !== "accounts";
-    if ($("#selBarCount")) $("#selBarCount").textContent = String(cnt);
-    if (delBtn) delBtn.hidden = cnt === 0;
-    if (protBtn) protBtn.hidden = cnt === 0;
-    if (unprotBtn) unprotBtn.hidden = cnt === 0;
-    if ($("#selCountDel")) $("#selCountDel").textContent = String(cnt);
+    setProperty(hint, "hidden", cnt === 0);
+    setProperty($("#selCountText"), "textContent", String(cnt));
+    setProperty($("#selectionActionBar"), "hidden", cnt === 0 || state.childView !== "accounts");
+    setProperty($("#selBarCount"), "textContent", String(cnt));
+    setProperty(delBtn, "hidden", cnt === 0);
+    setProperty(protBtn, "hidden", cnt === 0);
+    setProperty(unprotBtn, "hidden", cnt === 0);
+    setProperty($("#selCountDel"), "textContent", String(cnt));
     const allChk = $("#chkSelectAll");
     if (allChk) {
       const visible = state.accounts || [];
-      allChk.checked = visible.length > 0 && visible.every((a) => state.selectedIds.has(a.id));
+      setProperty(allChk, "checked", visible.length > 0 && visible.every((a) => state.selectedIds.has(a.id)));
     }
   }
 
@@ -1277,10 +1333,11 @@
   function bindEvents() {
     // Tabs
     function switchTab(target) {
+      state.activeTab = target;
       $$(".tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-tab") === target));
       $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${target}`));
+      renderVisibleState();
       if (target === "settings") loadSettings().catch((e) => showToast(e.message, "err"));
-      if (target === "mothers") renderMotherList();
     }
     $$(".tab").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.getAttribute("data-tab")));
@@ -1353,7 +1410,7 @@
         });
         if ($("#accountCategoryBar")) $("#accountCategoryBar").hidden = false;
         state.selectedIds.clear();
-        renderMatrix();
+        renderAccounts();
         connectSSE();
         fetchState().catch(() => {});
       });
@@ -1954,7 +2011,7 @@
         const id = e.target.getAttribute("data-id");
         if (e.target.checked) state.selectedIds.add(id);
         else state.selectedIds.delete(id);
-        updateSelectionUI();
+        renderAccounts();
       }
     });
 
@@ -2333,9 +2390,7 @@
         btn.classList.add("active");
         state.childView = btn.getAttribute("data-cview") || "accounts";
         syncCategoryActive();
-        renderMatrix();
         renderAccounts();
-        updateSelectionUI();
       });
     });
 
@@ -2351,9 +2406,7 @@
         state.selectedIds.clear();
         connectSSE();
         fetchState().catch(() => {});
-        renderMatrix();
         renderAccounts();
-        updateSelectionUI();
       });
     });
 

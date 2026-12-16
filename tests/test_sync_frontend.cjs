@@ -38,6 +38,7 @@ function harness() {
     ["#mMembersTbody", members],
   ]);
   const state = {
+    activeTab: "workbench",
     filter: "all", search: "", workspaceFilter: "", stateRequestId: 0, mothersSyncing: false, motherKicking: false,
     currentMotherProfile: "entry-a", selectedMothers: new Set(["entry-a", "entry-b"]),
     mothers: [{ profile: "entry-a", invites: [{ email: "pending@example.test" }] }], workspaces: [],
@@ -61,6 +62,7 @@ function harness() {
   context.api = context.window.TeamUI.api;
   context.esc = context.window.TeamUI.esc;
   vm.runInContext([
+    section("  const renderedHtml =", "  function fmtTs("),
     section("  function updateMotherSyncButtons()", "  function syncMotherSelectOptions()"),
     section("  function stateQuery()", "  function connectSSE("),
     section("  function renderMothers()", "  function renderStats()"),
@@ -73,6 +75,10 @@ function harness() {
     section('    $("#mMembersTbody")?.addEventListener', '    $("#btnModalPromoteAll")?.addEventListener'),
     section('    $("#btnModalClearInvites")?.addEventListener', "    // Import child accounts"),
   ].join("\n"), context);
+  // These request tests use string-only containers. DOM identity is covered by
+  // test_render_frontend.cjs with the actual keyed renderer and event handlers.
+  context.renderKeyedHtml = (container, rows, emptyHtml = "") =>
+    context.setHtml(container, rows.length ? rows.map(([, html]) => html).join("") : emptyHtml);
   const reply = (index, data, status = 200) => pending[index].resolve({
     status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(data),
   });
@@ -81,6 +87,7 @@ function harness() {
 
 function kickHarness() {
   const h = harness();
+  h.state.activeTab = "mothers";
   const mother = {
     profile: "entry-a", account_id: "workspace-a", seats_used: 2, seats_entitled: 5, seats_free: 3,
     members: [
@@ -288,7 +295,9 @@ test("both workspace controls sync every entry in that space, including unseen e
       ];
       // The workspace action covers the whole space even when a search hides some rows.
       h.context.filterMothersList = mothers => mothers.filter(m => m.profile !== "entry-4");
+      h.state.activeTab = "mothers";
       h.context.renderMotherList();
+      h.state.activeTab = "workbench";
       h.context.renderMothers();
       const groupButtons = renderedButtons(h.groups), gridButtons = renderedButtons(h.grid);
       const rowButtons = groupButtons.filter(b => b.textContent === "同步");
@@ -395,8 +404,11 @@ test("kick applies returned fresh state to the member list and workspace counts 
   assert.match(h.members.innerHTML, /remaining@example\.test/);
   assert.match(h.elements.get("#mMembersSummary").textContent, /已用席位 1\/5/);
   assert.equal(h.elements.get("#mStatUsed").textContent, "1");
-  assert.match(h.grid.innerHTML, /成员 \(1\)/);
+  assert.equal(h.grid.innerHTML, undefined, "hidden workbench is not rebuilt by kick completion");
   assert.match(h.groups.innerHTML, /成员 \(1\)/);
+  h.state.activeTab = "workbench";
+  h.context.renderMothers();
+  assert.match(h.grid.innerHTML, /成员 \(1\)/);
   assert.equal(h.state.accounts, accounts);
   assert.equal(h.state.stats, stats);
   assert.equal(h.state.batch, batch);

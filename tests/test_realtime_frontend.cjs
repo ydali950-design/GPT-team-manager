@@ -28,7 +28,8 @@ function harness() {
     setInterval: (fn, ms) => { const id = nextId++; intervals.set(id, { fn, ms }); return id; },
     clearInterval: (id) => intervals.delete(id),
   });
-  vm.runInContext(realtimeSource, context);
+  const renderHelpers = source.slice(source.indexOf("  const renderedHtml ="), source.indexOf("  function fmtTs("));
+  vm.runInContext(renderHelpers + realtimeSource, context);
   return { ...context, streams, pending, applied, timeouts, intervals, badge };
 }
 
