@@ -1474,13 +1474,13 @@
         $("#mCfgSess").value = "";
         $("#motherConfigModal").hidden = false;
       } else if (act === "delete") {
-        if (!(await uiConfirm(`确认删除非保护母号 ${prof} 吗？`, "删除空间入口", true))) return;
+        if (!(await uiConfirm(`确认删除空间入口 ${prof} 对应的账号吗？将同时删除工作空间池与全员账号池中的同邮箱账号、本地席位凭证及同邮箱全部空间入口，删除后不会自动恢复。受保护或运行中的账号会自动跳过。`, "删除账号", true))) return;
         const r = await api("/api/mothers/batch", {
           method: "POST",
           body: { action: "delete", profiles: [prof] },
         });
-        if ((r.deleted || []).length) showToast(`已删除母号 ${prof}`);
-        else showToast(`母号 ${prof} 受保护，未删除`, "err");
+        if ((r.deleted || []).length) showToast(`已删除 ${prof} 对应的两池同邮箱账号、本地席位凭证及同邮箱全部空间入口`);
+        else showToast(`入口 ${prof} 对应的账号未删除，请检查保护锁或运行状态`, "err");
         await fetchState();
       }
     }
@@ -1629,7 +1629,7 @@
         }
         if (
           action === "delete" &&
-          !(await uiConfirm(`确认删除选中的非保护母号？（受保护母号会自动跳过，共选中 ${target.length} 个）`, "批量删除入口", true))
+          !(await uiConfirm(`确认删除选中的 ${target.length} 个空间入口对应的账号吗？将同时删除工作空间池与全员账号池中的同邮箱账号、本地席位凭证及同邮箱全部空间入口，删除后不会自动恢复。受保护或运行中的账号会自动跳过。`, "批量删除账号", true))
         ) {
           return;
         }
@@ -1645,7 +1645,8 @@
           });
           if (action === "delete") {
             const skipN = (res.skipped_protected || []).length;
-            showToast(`已删除 ${(res.deleted || []).length} 个母号${skipN ? `，跳过受保护 ${skipN} 个` : ""}`);
+            const errs = res.errors || [];
+            showToast(`已删除 ${(res.deleted || []).length} 个空间入口${(res.deleted || []).length ? "，对应的两池同邮箱账号、本地席位凭证及同邮箱全部空间入口已一并删除" : ""}${skipN ? `；跳过受保护 ${skipN} 个入口` : ""}${errs.length ? `；${errs.join("；")}` : ""}`, errs.length ? "err" : "ok");
           } else {
             const errs = res.errors || [];
             showToast(`母号批量操作完成 (${res.processed || 0})${errs.length ? `，异常 ${errs.length} 个` : ""}`, errs.length ? "err" : "ok");

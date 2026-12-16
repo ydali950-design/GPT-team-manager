@@ -421,6 +421,23 @@ def auto_group_discovered_workspaces(
     session_token: str = "",
 ) -> list[str]:
     """Persist discovered Team Workspaces for an account, group by Workspace ID, and register Owners."""
+    with team_config._CONFIG_LOCK:
+        return _auto_group_discovered_workspaces(
+            account, discovered, settings, db, register_mother=register_mother,
+            access_token=access_token, session_token=session_token,
+        )
+
+
+def _auto_group_discovered_workspaces(
+    account: Mapping[str, Any],
+    discovered: list[Mapping[str, Any]],
+    settings: Settings,
+    db: AccountDB,
+    *,
+    register_mother: bool,
+    access_token: str,
+    session_token: str,
+) -> list[str]:
     import json as _json
 
     aid_row = str(account.get("id") or "").strip()
@@ -443,7 +460,7 @@ def auto_group_discovered_workspaces(
 
     for ws in discovered:
         wid = str(ws.get("account_id") or "").strip()
-        if not wid:
+        if not wid or db.is_locally_deleted(email, wid):
             continue
         wids.append(wid)
         role = str(ws.get("role") or "account-owner").strip() or "account-owner"
@@ -527,6 +544,55 @@ def auto_group_discovered_workspaces(
                 updates["owner_ok"] = 1
         db.update_fields(aid_row, **updates)
     return wids
+
+
+def register_workspace_pool_owners(snap: Mapping[str, Any], settings: Settings, db: AccountDB) -> list[str]:
+    """Register local accounts confirmed as Owners by a successful workspace read."""
+    wid = str(snap.get("account_id") or "").strip()
+    if not wid:
+        return []
+    added: list[str] = []
+    with team_config._CONFIG_LOCK:
+        data = team_config.load_all()
+        accounts = data["accounts"]
+        for member in snap.get("members") or []:
+            if member.get("role") != "account-owner" or member.get("status") == "deactivated":
+                continue
+            email = str(member.get("email") or "").strip().casefold()
+            if not email or db.is_locally_deleted(email, wid):
+                continue
+            if any(
+                str(p.get("email") or "").strip().casefold() == email
+                and str(p.get("account_id") or "").strip() == wid
+                for p in accounts.values() if isinstance(p, dict)
+            ):
+                continue
+            account = db.get_account_by_email(email, include_secrets=True, include_logs=False)
+            if not account:
+                continue
+            name = _safe_profile_slug(email, set(accounts))
+            token = str(account.get("web_access_token") or account.get("access_token") or "").strip()
+            if token.lower().startswith("bearer "):
+                token = token[7:].strip()
+            profile = {
+                "email": email, "account_id": wid,
+                "password": str(account.get("password") or ""),
+                "totp": str(account.get("totp_secret") or ""),
+                "protected": bool(account.get("is_protected")), "enabled": True,
+            }
+            if token:
+                profile["authorization"] = "Bearer " + token
+                profile["token_source"] = "web_login" if account.get("web_access_token") else "oauth"
+            accounts[name] = _apply_settings_proxy_pool(profile, settings)
+            added.append(name)
+        if added:
+            team_config.save_all(data)
+            raw = settings.get("MOTHER_PROFILES", "").strip()
+            if raw:
+                names = [p.strip() for p in raw.replace("，", ",").split(",") if p.strip()]
+                settings.update_env({"MOTHER_PROFILES": ",".join(dict.fromkeys(names + added))})
+            db.notify_change()
+    return added
 
 
 def web_login_and_discover(
@@ -696,24 +762,43 @@ def update_mothers_flags(
     return {"ok": True, "updated": changed}
 
 
-def delete_mothers(profiles: list[str], settings: Settings, db: AccountDB) -> dict[str, Any]:
+def delete_mothers(profiles: list[str], settings: Settings, db: AccountDB, *, delete_account: bool = False) -> dict[str, Any]:
+    with team_config._CONFIG_LOCK:
+        return _delete_mothers(profiles, settings, db, delete_account=delete_account)
+
+
+def _delete_mothers(profiles: list[str], settings: Settings, db: AccountDB, *, delete_account: bool) -> dict[str, Any]:
     data = team_config.load_all()
     accounts = data.get("accounts") if isinstance(data.get("accounts"), dict) else {}
     deleted: list[str] = []
     skipped_protected: list[str] = []
+    skipped_running: list[str] = []
     deleted_wids: set[str] = set()
+    snapshots = {s["profile"]: s for s in db.list_mother_snapshots()}
+    emails = {
+        name: str(prof.get("email") or jwtinfo.decode(str(prof.get("authorization") or "")).get("email")
+                  or snapshots.get(name, {}).get("email") or "").strip().casefold()
+        for name, prof in accounts.items() if isinstance(prof, dict)
+    }
     for p in profiles:
         prof = accounts.get(p)
         if not isinstance(prof, dict):
             continue
-        if bool(prof.get("protected", True)):
+        email = emails[p]
+        related = ([name for name in accounts if email and emails.get(name) == email] or [p]) if delete_account else [p]
+        account = db.get_account_by_email(email, include_logs=False) if email and delete_account else None
+        if any(bool(accounts[name].get("protected", True)) for name in related) or (account and account.get("is_protected")):
             skipped_protected.append(p)
             continue
-        wid = str(prof.get("account_id") or "").strip()
-        if wid:
-            deleted_wids.add(wid)
-        accounts.pop(p, None)
-        deleted.append(p)
+        if account and (account.get("status") == "running" or not db.delete_accounts([account["id"]], skip_running=True)):
+            skipped_running.append(p)
+            continue
+        for name in related:
+            wid = str(accounts[name].get("account_id") or "").strip()
+            if wid:
+                deleted_wids.add(wid)
+            accounts.pop(name)
+            deleted.append(name)
     if deleted:
         if data.get("active") in deleted:
             data["active"] = next(iter(accounts.keys()), "")
@@ -734,7 +819,10 @@ def delete_mothers(profiles: list[str], settings: Settings, db: AccountDB) -> di
                 db.delete_workspace_meta(wid)
             except Exception:
                 pass
-    return {"ok": True, "deleted": deleted, "skipped_protected": skipped_protected}
+    return {
+        "ok": True, "deleted": deleted, "skipped_protected": skipped_protected,
+        "errors": [f"{p}: 账号正在运行，已跳过删除" for p in skipped_running],
+    }
 
 
 def sync_mother_snapshot(
@@ -832,6 +920,7 @@ def _sync_mother_snapshot(
             "synced_at": utc_now(),
         }
         _save_workspace_snapshot(db, snap)
+        register_workspace_pool_owners(snap, settings, db)
         return snap
     except Exception as exc:
         if (

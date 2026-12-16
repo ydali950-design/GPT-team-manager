@@ -505,6 +505,18 @@ def create_app(
                 for err in pool.map(_sync_one, targets):
                     if err:
                         errors.append(err)
+        if target_ws and not target and not dedup_ws:
+            # Successful reads register other local Owners. Authenticate those new
+            # entries in the same click without contacting unrelated workspaces.
+            new_targets = [
+                m["profile"] for m in list_configured_mothers(settings)
+                if m["account_id"] == target_ws and m["profile"] not in targets
+            ]
+            for prof in new_targets:
+                try:
+                    sync_mother_snapshot(prof, settings, store, router=runner.proxy_router, _relogin_on_401=False)
+                except Exception as exc:
+                    errors.append(f"{prof}: {exc}")
         try:
             store.migrate_legacy_mothers_to_unified((team_config.load_all() or {}).get("accounts") or {})
             matrix.sync_workspace_members_to_matrix()
@@ -638,6 +650,8 @@ def create_app(
         body = request.get_json(silent=True) or {}
         action = str(body.get("action") or "").strip().lower()
         profiles = [str(p).strip() for p in (body.get("profiles") or []) if str(p).strip()]
+        if action == "delete" and not profiles:
+            return jsonify({"ok": False, "error": "请明确选择要从两个账号池删除的账号"}), 400
         if not profiles:
             profiles = settings.mother_profiles()
         if not profiles:
@@ -654,7 +668,7 @@ def create_app(
             store.notify_change()
             return jsonify(_with_mothers_payload({**res, "processed": res.get("updated", 0)}))
         if action == "delete":
-            res = delete_mothers(profiles, settings, store)
+            res = delete_mothers(profiles, settings, store, delete_account=True)
             return jsonify(_with_mothers_payload(res))
 
         def _worker(prof: str) -> str | None:
