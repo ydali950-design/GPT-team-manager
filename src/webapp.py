@@ -78,6 +78,29 @@ _SSE_POLL_SECONDS = 1.0
 _SSE_HEARTBEAT_SECONDS = 10.0
 
 
+def _discovery_capacity_stage(account: dict[str, Any], workspaces: dict[str, dict[str, Any]]) -> str:
+    """Describe discovery results using current snapshots, without persisting capacity as task history."""
+    stage = str(account.get("stage") or "")
+    if account.get("status") != "success" or stage not in {"有席位待拉满", "已发现工作空间"}:
+        return stage
+    workspace_ids = {
+        c["workspace_id"] for c in account.get("seat_creds") or []
+        if c.get("workspace_id") and c.get("plan_type") != "free" and c.get("seat_status") != "kicked"
+    }
+    spaces = [workspaces.get(wid) for wid in workspace_ids]
+    if not spaces or any(not w or not w["synced_at"] or w["seats_entitled"] <= 0 for w in spaces):
+        return "席位待同步"
+    if all(w["seats_used"] >= w["seats_entitled"] for w in spaces):
+        return "空间已满"
+    free = sum(w["seats_free"] for w in spaces)
+    if free > 0:
+        return f"有空位待拉满（{free}）"
+    pending = sum(w["pending_invites"] for w in spaces)
+    if pending > 0:
+        return f"待接受邀请（{pending}）"
+    return "空间已满"
+
+
 def create_app(
     settings: Settings,
     *,
@@ -254,8 +277,10 @@ def create_app(
             em = str(c.get("email") or "").strip().lower()
             if em:
                 creds_by_email.setdefault(em, []).append(c)
+        workspaces_by_id = {w["account_id"]: w for w in workspaces if w["account_id"]}
         for acc in accounts:
             acc["seat_creds"] = creds_by_email.get(str(acc.get("email") or "").strip().lower(), [])
+            acc["stage"] = _discovery_capacity_stage(acc, workspaces_by_id)
         matrix_creds = (
             [c for c in all_creds if str(c.get("workspace_id") or "") == workspace]
             if workspace

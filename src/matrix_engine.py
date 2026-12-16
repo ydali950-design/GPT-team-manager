@@ -548,7 +548,7 @@ class MatrixEngine:
                     status="success",
                     login_ok=1,
                     error_code="",
-                    stage="有席位待拉满" if disc else "无自有席位",
+                    stage="已发现工作空间" if disc else "无自有席位",
                     message=f"登录成功，发现 {len(disc)} 个工作空间" if disc else "登录成功，无自有席位，可互相入坑",
                 )
                 with lock:

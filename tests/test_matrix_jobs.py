@@ -319,6 +319,72 @@ def test_manual_discovery_syncs_only_discovered_selected_space(fill_job, monkeyp
     assert profile["account_id"] == "selected-space"
     promote.assert_not_called()
     assert "识别空间 1" in job.engine.status()["last_summary"]
+    assert job.db.get_account(job.picked["id"])["stage"] == "已发现工作空间"
+
+
+@pytest.mark.parametrize("stage", ["有席位待拉满", "已发现工作空间"])
+def test_discovery_stage_follows_seat_changes_without_rewriting_history(fill_job, stage):
+    job = fill_job
+    aid = job.picked["id"]
+    job.db.update_fields(aid, status="success", stage=stage, message="登录成功，发现 1 个工作空间")
+    job.db.upsert_seat_credential(job.picked["email"], "space-a", seat_status="active", plan_type="team")
+    original = job.db.get_account(aid)
+    for used, entitled, pending, expected in [
+        (5, 5, 0, "空间已满"),
+        (2, 5, 1, "有空位待拉满（2）"),
+        (1, 5, 4, "待接受邀请（4）"),
+        (5, 5, 1, "空间已满"),
+        (0, 0, 0, "席位待同步"),
+    ]:
+        job.db.upsert_mother_snapshot({**job.snapshot, "seats_used": used, "seats_entitled": entitled, "pending_invites": pending})
+        version = job.db.version()
+        state = job.client.get("/api/state").get_json()
+        row = next(a for a in state["accounts"] if a["id"] == aid)
+        assert row["stage"] == expected
+        assert row["message"] == original["message"]
+        assert job.db.get_account(aid) == original
+        assert job.db.version() == version
+    job.sync.assert_not_called()
+
+
+@pytest.mark.parametrize("status,stage", [("running", "探活查席位"), ("failed", "失败"), ("success", "完成")])
+def test_capacity_display_preserves_other_task_progress(fill_job, status, stage):
+    job = fill_job
+    job.db.update_fields(job.picked["id"], status=status, stage=stage)
+    job.db.upsert_seat_credential(job.picked["email"], "space-a")
+    state = job.client.get("/api/state").get_json()
+    row = next(a for a in state["accounts"] if a["id"] == job.picked["id"])
+    assert (row["status"], row["stage"]) == (status, stage)
+
+
+def test_discovery_stage_ignores_other_spaces_and_kicked_memberships(fill_job):
+    job = fill_job
+    job.db.update_fields(job.picked["id"], status="success", stage="有席位待拉满", joined_ok=1, team_account_id="space-a")
+    job.db.upsert_seat_credential(job.picked["email"], "space-a", seat_status="kicked")
+    state = job.client.get("/api/state").get_json()
+    row = next(a for a in state["accounts"] if a["id"] == job.picked["id"])
+    assert state["workspace_stats"]["seats_free"] == 2
+    assert row["stage"] == "席位待同步"
+
+
+def test_discovery_stage_requires_current_membership_not_only_a_legacy_workspace_id(fill_job):
+    job = fill_job
+    job.db.update_fields(job.picked["id"], status="success", stage="有席位待拉满", joined_ok=1, team_account_id="space-a")
+    job.db.upsert_mother_snapshot({**job.snapshot, "seats_used": 3})
+    state = job.client.get("/api/state").get_json()
+    row = next(a for a in state["accounts"] if a["id"] == job.picked["id"])
+    assert row["seat_creds"] == []
+    assert row["stage"] == "席位待同步"
+
+
+def test_discovery_stage_waits_for_missing_workspace_capacity(fill_job):
+    job = fill_job
+    job.db.update_fields(job.picked["id"], status="success", stage="有席位待拉满")
+    job.db.upsert_seat_credential(job.picked["email"], "space-a")
+    job.db.upsert_seat_credential(job.picked["email"], "not-synced")
+    state = job.client.get("/api/state").get_json()
+    row = next(a for a in state["accounts"] if a["id"] == job.picked["id"])
+    assert row["stage"] == "席位待同步"
 
 
 def test_manual_discovery_reports_ineligible_selection(fill_job):
