@@ -359,9 +359,9 @@
     const stopMxBtn = $("#btnStopMatrix");
     if (stopMxBtn) stopMxBtn.hidden = !mx.active;
     if (mxPill) {
-      const cls = mx.active ? "warn" : mx.last_error ? "err" : mx.last_summary ? "ok" : "muted";
+      const cls = mx.active || mx.phase === "stopped" ? "warn" : mx.last_error ? "err" : mx.last_summary ? "ok" : "muted";
       mxPill.className = `pill ${cls}`;
-      const txt = mx.active ? mx.message || "矩阵执行中..." : mx.last_summary || "矩阵空闲";
+      const txt = mx.active ? mx.message || "矩阵执行中..." : mx.last_error || mx.last_summary || "矩阵空闲";
       mxPill.innerHTML = `<span class="dot"></span>${esc(txt)}`;
     }
 

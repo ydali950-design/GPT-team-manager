@@ -51,7 +51,7 @@ from teamctl.vendor.totp import current_totp
 
 from .auto_manager import AutoManager
 from .config import Settings
-from .db import AccountDB
+from .db import AccountDB, utc_now
 from .matrix_engine import MatrixEngine
 from .rebind_service import remaining_seconds
 from .reconciler import SeatReconciler
@@ -1410,8 +1410,22 @@ def create_app(
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "concurrency 必须为数字"}), 400
 
+        # Reserve the job before starting its thread. Clear an old stop request
+        # here, so a new stop arriving after acceptance cannot be erased later.
+        if mode != "full":
+            if not matrix._run_lock.acquire(blocking=False):
+                return jsonify({"ok": True, "busy": True, "matrix": matrix.status()})
+            matrix._stop_event.clear()
+            matrix._set_state(
+                active=True, phase="queued", message="矩阵任务准备中...",
+                last_error="", last_summary="", last_run_at=utc_now(),
+            )
+
         def _bg():
             try:
+                if mode != "full" and matrix._stop_event.is_set():
+                    matrix._set_state(active=False, phase="stopped", message="任务已停止", last_summary="任务已停止")
+                    return
                 if mode == "full":
                     reconciler.run_full(
                         allow_cross_join=allow_cross,
@@ -1445,8 +1459,16 @@ def create_app(
                         allow_cross_join=allow_cross,
                         concurrency=conc,
                     )
-                    msg = f"自动填满席位 {r['joined']}/{r['attempted']}"
-                    matrix._set_state(active=False, phase="idle", message=msg, last_summary=msg)
+                    msg = f"入席并升 Owner {r['joined']}/{r['attempted']}"
+                    if r.get("skipped"):
+                        msg += f" · 停止后跳过 {r['skipped']}"
+                    details = list(r.get("errors") or [])
+                    if r.get("reason"):
+                        details.append(r["reason"])
+                    matrix._set_state(
+                        active=False, phase="idle", message=msg, last_summary=msg,
+                        last_error="；".join(details[:3]),
+                    )
                 elif mode == "harvest":
                     matrix._set_state(active=True, phase="harvest", message="正在获取全空间 Codex OAuth 凭证与额度...", last_error="")
                     r = matrix.harvest_matrix_credentials(workspace_id=ws_id, cred_ids=ids or None, refresh_all=bool(body.get("refresh_all")), concurrency=conc)
@@ -1477,10 +1499,22 @@ def create_app(
                     r = matrix.handover_oauth_blocked_seats(account_ids=ids or None, workspace_id=ws_id, concurrency=conc)
                     msg = f"交接 {r['handed_over']} 空间 · 拉入 {r['invited']} 健康号 · 退出腾位 {r['exited']}"
                     matrix._set_state(active=False, phase="idle", message=msg, last_summary=msg)
+                if mode != "full" and matrix._stop_event.is_set():
+                    msg = f"{matrix.status().get('last_summary') or '矩阵任务'} · 已停止"
+                    matrix._set_state(active=False, phase="stopped", message=msg, last_summary=msg)
             except Exception as exc:
                 matrix._set_state(active=False, phase="error", last_error=str(exc)[:260], message=f"矩阵任务异常: {exc}")
+            finally:
+                if mode != "full":
+                    matrix._run_lock.release()
 
-        threading.Thread(target=_bg, name=f"MatrixRun-{mode}", daemon=True).start()
+        try:
+            threading.Thread(target=_bg, name=f"MatrixRun-{mode}", daemon=True).start()
+        except Exception:
+            if mode != "full":
+                matrix._run_lock.release()
+                matrix._set_state(active=False, phase="error", last_error="任务线程启动失败，请重试")
+            raise
         return jsonify({"ok": True, "started": True, "mode": mode, "matrix": matrix.status()})
 
     @app.route("/api/matrix/stop", methods=["POST"])

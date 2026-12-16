@@ -579,6 +579,8 @@ class MatrixEngine:
         ws_filter = set(target_workspaces) if target_workspaces else None
         promoted_total = 0
         for ws in workspaces:
+            if self._stop_event.is_set():
+                break
             wid = str(ws.get("account_id") or "").strip()
             if not wid or (ws_filter is not None and wid not in ws_filter):
                 continue
@@ -592,6 +594,8 @@ class MatrixEngine:
             except Exception:
                 cands = [str(ws.get("primary_profile") or "")] if ws.get("primary_profile") else []
             for prof in cands:
+                if self._stop_event.is_set():
+                    break
                 try:
                     res = self._promote_all_fn(prof, self.settings, router=self.proxy_router)
                     promoted_total += int(res.get("promoted") or 0)
@@ -615,10 +619,14 @@ class MatrixEngine:
         concurrency: int = 3,
     ) -> dict[str, Any]:
         """Automatically invite & promote healthy pool accounts into every empty seat across Workspaces."""
+        empty_result = {"joined": 0, "attempted": 0, "planned": 0, "skipped": 0, "errors": []}
+        errors: list[str] = []
         mothers_init = list_configured_mothers(self.settings)
         ws_filter_init = set(target_workspaces) if target_workspaces else None
         synced_wids: set[str] = set()
         for m in mothers_init:
+            if self._stop_event.is_set():
+                return {**empty_result, "errors": errors[:20], "stopped": True}
             if not m.get("enabled", True):
                 continue
             wid_m = str(m.get("account_id") or "").strip()
@@ -627,11 +635,17 @@ class MatrixEngine:
             if ws_filter_init is not None and wid_m not in ws_filter_init:
                 continue
             synced_wids.add(wid_m)
+            if self.status().get("active"):
+                self._set_state(message=f"正在检查第 {len(synced_wids)} 个空间的空位...")
             try:
                 self._sync_mother_fn(m["profile"], self.settings, self.db, router=self.proxy_router)
-            except Exception:
-                pass
+            except Exception as exc:
+                errors.append(f"空间 {wid_m[:8]} 同步失败: {exc}")
+        if self._stop_event.is_set():
+            return {**empty_result, "errors": errors[:20], "stopped": True}
         self.promote_existing_non_owners(target_workspaces)
+        if self._stop_event.is_set():
+            return {**empty_result, "errors": errors[:20], "stopped": True}
         self.sync_workspace_members_to_matrix()
         mothers = list_configured_mothers(self.settings)
         snaps = {s["profile"]: s for s in self.db.list_mother_snapshots()}
@@ -682,6 +696,8 @@ class MatrixEngine:
                 ws_members.setdefault(c["workspace_id"], set()).add(em)
 
         tasks: list[tuple[dict[str, Any], str, str]] = []
+        free_total = 0
+        pending_total = 0
         ws_filter = set(target_workspaces) if target_workspaces else None
         for ws in workspaces:
             wid = str(ws.get("account_id") or "").strip()
@@ -693,6 +709,8 @@ class MatrixEngine:
             used = max(int(ws.get("seats_used") or 0), len(ws_members.get(wid, set())))
             pend = int(ws.get("pending_invites") or 0)
             free = max(0, ent - used - pend) if ent > 0 else 0
+            free_total += free
+            pending_total += pend
             if free <= 0:
                 continue
 
@@ -722,17 +740,24 @@ class MatrixEngine:
                 already_in_ws.add(cand["email"])
 
         if not tasks:
-            return {"joined": 0, "attempted": 0, "errors": []}
+            if not candidates_map:
+                reason = "本次账号中，健康且密码、2FA 齐全的可用账号为 0"
+            elif free_total <= 0:
+                reason = "根据当前席位信息，目标空间可用空位为 0"
+                if pending_total:
+                    reason += f"（待接受邀请 {pending_total} 个也占用席位）"
+            else:
+                reason = "排除已有成员、已有邀请和禁止跨空间加入的账号后，本次没有可执行的入席组合"
+            return {**empty_result, "errors": errors[:20], "reason": reason, "stopped": False}
 
         joined = 0
-        errors: list[str] = []
+        attempted = 0
+        completed = 0
         touched_mothers: set[str] = set()
         lock = threading.Lock()
 
-        def _join_task(item: tuple[dict[str, Any], str, str]) -> None:
+        def _join_one(item: tuple[dict[str, Any], str, str]) -> None:
             nonlocal joined
-            if self._stop_event.is_set():
-                return
             cand, wid, fallback_prof = item
             try:
                 cands_prof = pick_mother_candidates(self.settings, self.db, preferred=f"ws:{wid}")
@@ -745,6 +770,8 @@ class MatrixEngine:
 
             last_err: Exception | None = None
             for prof in cands_prof:
+                if self._stop_event.is_set():
+                    break
                 try:
                     res = self._join_owner_fn(
                         child=cand,
@@ -777,6 +804,22 @@ class MatrixEngine:
                 with lock:
                     errors.append(f"{cand['email']} -> {wid[:8]}: {last_err}")
 
+        def _join_task(item: tuple[dict[str, Any], str, str]) -> None:
+            nonlocal attempted, completed
+            if self._stop_event.is_set():
+                return
+            with lock:
+                attempted += 1
+            try:
+                _join_one(item)
+            finally:
+                with lock:
+                    completed += 1
+                    if self.status().get("active"):
+                        self._set_state(message=f"入席并升 Owner：已处理 {completed}/{len(tasks)} · 成功 {joined}")
+
+        if self.status().get("active"):
+            self._set_state(message=f"准备入席并升 Owner：共 {len(tasks)} 个席位任务")
         with ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(tasks)))) as pool:
             list(pool.map(_join_task, tasks))
 
@@ -785,7 +828,10 @@ class MatrixEngine:
                 self._sync_mother_fn(prof, self.settings, self.db, router=self.proxy_router)
             except Exception:
                 pass
-        return {"joined": joined, "attempted": len(tasks), "errors": errors[:20]}
+        return {
+            "joined": joined, "attempted": attempted, "planned": len(tasks),
+            "skipped": len(tasks) - attempted, "stopped": self._stop_event.is_set(), "errors": errors[:20],
+        }
 
     def harvest_matrix_credentials(
         self,

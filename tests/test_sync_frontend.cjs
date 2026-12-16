@@ -75,6 +75,18 @@ function harness() {
   return { context, state, all, batch, clear, modal, grid, groups, syncButtons, elements, pending, reply, applied, toasts, opened };
 }
 
+function matrixHarness(matrix = {}) {
+  const h = harness();
+  const pill = { className: "", innerHTML: "" };
+  const stop = button("⛔ 停止收敛");
+  h.state.matrix = matrix;
+  h.state.childView = "accounts";
+  h.elements.set("#matrixStatusPill", pill);
+  h.elements.set("#btnStopMatrix", stop);
+  vm.runInContext(section("  function renderMatrix()", "  function renderAccounts()"), h.context);
+  return { ...h, pill, stop };
+}
+
 function renderedButtons(container) {
   return Array.from(container.innerHTML.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g), ([, attrs, label]) =>
     button(label, Object.fromEntries(Array.from(attrs.matchAll(/([\w-]+)="([^"]*)"/g), ([, name, value]) => [name, value]))));
@@ -388,4 +400,59 @@ test("cleanup refresh failures preserve the mutation error and restore the contr
   assert.equal(h.opened.length, 0);
   assert.equal(h.clear.disabled, false);
   assert.deepEqual(h.toasts.at(-1), { message: "已撤销 2 条待接邀请; 撤销被拒绝; 状态刷新失败: 连接中断", type: "err" });
+});
+
+test("inactive matrix errors are visible and replace stale success summaries", async (t) => {
+  for (const last_summary of ["", "上次成功填充 2 个席位"]) {
+    await t.test(last_summary || "no previous summary", () => {
+      const h = matrixHarness({ active: false, last_summary, last_error: '填充失败: <入口> & "授权已过期"' });
+      h.context.renderMatrix();
+      assert.equal(h.pill.className, "pill err");
+      assert.equal(h.pill.innerHTML, '<span class="dot"></span>填充失败: &lt;入口&gt; &amp; &quot;授权已过期&quot;');
+      assert.equal(h.stop.hidden, true);
+    });
+  }
+});
+
+test("stopped matrix tasks use warning styling with or without an error reason", async (t) => {
+  for (const last_error of ["", "用户已停止任务"]) {
+    await t.test(last_error || "summary only", () => {
+      const h = matrixHarness({ active: false, phase: "stopped", last_error, last_summary: "任务已停止" });
+      h.context.renderMatrix();
+      assert.equal(h.pill.className, "pill warn");
+      assert.equal(h.pill.innerHTML, `<span class="dot"></span>${last_error || "任务已停止"}`);
+      assert.equal(h.stop.hidden, true);
+    });
+  }
+});
+
+test("active matrix tasks retain their escaped progress message and running fallback", async (t) => {
+  for (const [message, expected] of [
+    ['<阶段> & "执行中"', "&lt;阶段&gt; &amp; &quot;执行中&quot;"],
+    ["", "矩阵执行中..."],
+  ]) {
+    await t.test(message || "running fallback", () => {
+      const h = matrixHarness({ active: true, message, last_error: "旧错误", last_summary: "旧摘要" });
+      h.context.renderMatrix();
+      assert.equal(h.pill.className, "pill warn");
+      assert.equal(h.pill.innerHTML, `<span class="dot"></span>${expected}`);
+      assert.equal(h.stop.hidden, false);
+    });
+  }
+});
+
+test("successful matrix tasks keep their escaped summary and success styling", () => {
+  const h = matrixHarness({ active: false, last_error: "", last_summary: '<完成> & "2 个席位"' });
+  h.context.renderMatrix();
+  assert.equal(h.pill.className, "pill ok");
+  assert.equal(h.pill.innerHTML, '<span class="dot"></span>&lt;完成&gt; &amp; &quot;2 个席位&quot;');
+  assert.equal(h.stop.hidden, true);
+});
+
+test("empty matrix state keeps its idle text and muted styling", () => {
+  const h = matrixHarness();
+  h.context.renderMatrix();
+  assert.equal(h.pill.className, "pill muted");
+  assert.equal(h.pill.innerHTML, '<span class="dot"></span>矩阵空闲');
+  assert.equal(h.stop.hidden, true);
 });
