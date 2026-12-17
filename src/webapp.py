@@ -701,6 +701,7 @@ def create_app(
             str(cfg[p].get("email") or jwtinfo.decode(str(cfg[p].get("authorization") or "")).get("email") or "")
             for p in imported if p in cfg
         ])
+        store.migrate_legacy_mothers_to_unified({p: cfg[p] for p in imported if p in cfg})
         store.notify_change()
         return jsonify(_with_mothers_payload({"ok": True, **res}))
 
@@ -815,7 +816,15 @@ def create_app(
             prof["enabled"] = bool(body.get("enabled"))
         if not prof.get("proxy_pool"):
             prof["proxy_pool"] = settings.proxy_pool()
-        team_config.save_profile(prof, profile)
+        prof["name"] = profile
+        team_config.save_profile(prof)
+        raw_profiles = settings.get("MOTHER_PROFILES", "").strip()
+        if raw_profiles:
+            names = settings.mother_profiles()
+            settings.update_env({"MOTHER_PROFILES": ",".join(dict.fromkeys(names + [profile]))})
+        email = str(prof.get("email") or jwtinfo.decode(str(prof.get("authorization") or "")).get("email") or "")
+        store.clear_local_deletions([email])
+        store.migrate_legacy_mothers_to_unified({profile: prof})
         if body.get("workspace_alias") is not None and prof.get("account_id"):
             store.upsert_workspace_meta(str(prof["account_id"]), alias=str(body.get("workspace_alias") or ""))
         store.notify_change()

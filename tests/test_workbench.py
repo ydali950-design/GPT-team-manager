@@ -428,7 +428,9 @@ class WorkbenchTests(unittest.TestCase):
             self.assertEqual(r_health.status_code, 200)
             r_state = client.get("/api/state")
             self.assertEqual(r_state.status_code, 200)
-            self.assertEqual(len(r_state.get_json()["mothers"]), 2)
+            entries = r_state.get_json()["mothers"]
+            self.assertEqual(len(entries), 3)
+            self.assertEqual(len([m for m in entries if m["email"] == final["email"] and m["account_id"] == "ws-team-main"]), 1)
 
             r_rev = client.post(f"/api/accounts/{acc_id}/reveal")
             self.assertEqual(r_rev.status_code, 200, msg=str(r_rev.get_json()))
@@ -623,8 +625,8 @@ class WorkbenchTests(unittest.TestCase):
         }
         saved = {}
 
-        def fake_save(prof, name):
-            saved[name] = dict(prof)
+        def fake_save(prof, set_active=True):
+            saved[prof["name"]] = dict(prof)
 
         app = create_app(self.settings, db=self.db, start_proxy_chain=False)
         client = app.test_client()

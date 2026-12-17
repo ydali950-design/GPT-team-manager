@@ -15,6 +15,7 @@ from src.db import AccountDB
 from src.matrix_engine import MatrixEngine
 from src.scheduler import TeamBatchScheduler
 from src.webapp import create_app
+from src.team_bridge import reconcile_pool_owner_entries
 from teamctl import config as team_config
 from teamctl.proxy_chain import ProxyChainManager
 
@@ -41,6 +42,7 @@ def main() -> None:
     try:
         store.migrate_legacy_mothers_to_unified((team_config.load_all() or {}).get("accounts") or {})
         matrix.sync_workspace_members_to_matrix()
+        reconcile_pool_owner_entries(settings, store)
     except Exception as exc:
         logging.getLogger(__name__).warning("startup unified owner merge failed: %s", exc)
     auto_mgr = AutoManager(settings, store, runner, matrix_engine=matrix, start_thread=True)

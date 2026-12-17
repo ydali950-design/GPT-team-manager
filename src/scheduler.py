@@ -28,6 +28,7 @@ from .team_bridge import (
     pick_mother_candidates,
     pick_mother_profile,
     query_codex_quota,
+    register_workspace_pool_owners,
     sync_mother_snapshot,
     web_login_and_discover,
 )
@@ -539,6 +540,10 @@ class TeamBatchScheduler:
                 team_user_id=team_uid,
                 team_role=team_role,
                 seat_status="active",
+            )
+            register_workspace_pool_owners(
+                {"account_id": team_wid, "members": [{"email": acc["email"], "role": team_role}]},
+                self.settings, self.db,
             )
 
     def _step_refresh_and_quota(self, account_id: str, *, retry_limit: int) -> None:

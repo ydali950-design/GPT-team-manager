@@ -51,6 +51,127 @@ def workspace_reads(pools):
     ))
 
 
+@pytest.mark.parametrize("line,wid", [
+    ("new@example.test----password----JBSWY3DPEHPK3PXP", ""),
+    ("new-entry----new@example.test----space-new----Bearer test-token", "space-new"),
+])
+def test_import_is_immediately_visible_without_workspace_sync(pools, line, wid):
+    with patch.object(webapp, "sync_mother_snapshot") as sync:
+        result = pools.client.post("/api/mothers/import", json={"text": line}).get_json()
+    assert result["ok"], result
+    sync.assert_not_called()
+    account = pools.db.get_account_by_email("new@example.test", include_secrets=True)
+    assert account is not None
+    assert account["team_account_id"] == wid
+    assert bool(account["owner_ok"]) == bool(wid)
+    assert bool(account["joined_ok"]) == bool(wid)
+    assert account["is_protected"] == 0
+    assert pools.db.get_account_by_email("new@example.test")["id"] in {
+        a["id"] for a in pools.client.get("/api/state").get_json()["accounts"]
+    }
+    pools.client.post("/api/mothers/import", json={"text": line})
+    assert len([a for a in pools.db.list_accounts() if a["email"] == "new@example.test"]) == 1
+
+
+def test_save_new_entry_uses_requested_name_and_links_pool(pools):
+    result = pools.client.post("/api/mothers/save", json={
+        "profile": "saved-entry", "email": "saved@example.test", "account_id": "space-new",
+        "authorization": "test-token", "protected": False,
+    }).get_json()
+    assert result["ok"], result
+    config = team_config.load_all()["accounts"]
+    assert "saved-entry" in config and "default" not in config
+    assert "saved-entry" in pools.settings.mother_profiles()
+    assert pools.db.get_account_by_email("saved@example.test")["team_account_id"] == "space-new"
+
+
+def test_import_restores_only_explicit_identity_and_preserves_existing_secrets(pools):
+    pools.db.delete_accounts([account_id_for_email("deleted@example.test")])
+    before = pools.db.get_account_by_email("peer@example.test", include_secrets=True, include_logs=False)
+    pools.client.post("/api/mothers/import", json={
+        "text": "peer-entry----peer@example.test----space-a----Bearer replacement",
+    })
+    after = pools.db.get_account_by_email("peer@example.test", include_secrets=True, include_logs=False)
+    assert after["password"] == before["password"] and after["web_access_token"] == before["web_access_token"]
+    assert pools.db.is_locally_deleted("deleted@example.test")
+    result = pools.client.post("/api/mothers/import", json={
+        "text": "restored----deleted@example.test----space-a----Bearer restored",
+    }).get_json()
+    assert result["ok"] and pools.db.get_account_by_email("deleted@example.test")
+    assert not pools.db.is_locally_deleted("deleted@example.test")
+
+
+def test_local_owner_linkage_registers_all_active_owners_without_network(pools):
+    p = pools
+    for name in ("main", "peer", "member"):
+        p.db.upsert_seat_credential(f"{name}@example.test", "space-a", team_role="account-owner", seat_status="active")
+    with patch.object(bridge, "_read_workspace_snapshot") as remote:
+        added = bridge.reconcile_pool_owner_entries(p.settings, p.db)
+    remote.assert_not_called()
+    assert len(added) == 2
+    entries = [m for m in p.client.get("/api/state").get_json()["mothers"] if m["account_id"] == "space-a"]
+    assert {m["email"] for m in entries} == {f"{n}@example.test" for n in ("main", "peer", "member")}
+    assert all(not m.get("synced_at") for m in entries if m["profile"] != "main")
+    before = deepcopy(team_config.load_all())
+    assert bridge.reconcile_pool_owner_entries(p.settings, p.db) == []
+    assert team_config.load_all() == before
+
+
+def test_local_linkage_ignores_inactive_roles_and_never_undoes_account_deletion(pools):
+    p = pools
+    for name, role, status in (("peer", "account-owner", "active"),
+                               ("member", "standard-user", "active"),
+                               ("deactivated", "account-owner", "abnormal"),
+                               ("locked", "account-owner", "kicked")):
+        p.db.upsert_seat_credential(f"{name}@example.test", "space-a", team_role=role, seat_status=status)
+    bridge.reconcile_pool_owner_entries(p.settings, p.db)
+    result = p.client.post("/api/accounts/delete", json={"ids": [account_id_for_email("peer@example.test")]}).get_json()
+    assert result["deleted"] == 1 and len(result["deleted_profiles"]) == 1
+    bridge.reconcile_pool_owner_entries(p.settings, p.db)
+    assert team_config.load_all()["accounts"] == p.profiles
+    assert p.db.get_account_by_email("peer@example.test") is None
+
+
+def test_kicked_membership_clears_stale_primary_owner_but_preserves_other_seats(pools):
+    p = pools
+    aid = account_id_for_email("peer@example.test")
+    p.db.update_fields(aid, team_account_id="space-a", team_role="account-owner", owner_ok=1, joined_ok=1,
+                       discovered_workspaces=json.dumps(["space-a", "space-b"]))
+    p.db.upsert_seat_credential("peer@example.test", "space-b", team_role="account-owner", seat_status="active")
+    p.db.upsert_seat_credential("peer@example.test", "space-a", team_role="account-owner", seat_status="kicked")
+    account = p.db.get_account(aid, include_secrets=True)
+    assert account["team_account_id"] == "space-b" and account["owner_ok"] == 1
+    assert account["password"] == "peer-password"
+    p.db.upsert_seat_credential("peer@example.test", "space-b", seat_status="kicked")
+    account = p.db.get_account(aid)
+    assert account["team_account_id"] == "" and not account["owner_ok"] and not account["joined_ok"]
+    bridge.reconcile_pool_owner_entries(p.settings, p.db)
+    assert not any(m["email"] == "peer@example.test" for m in team_config.load_all()["accounts"].values())
+
+
+def test_startup_linkage_repairs_historical_kicked_owner_without_recreating_entry(pools):
+    p = pools
+    aid = account_id_for_email("peer@example.test")
+    p.db.upsert_seat_credential("peer@example.test", "space-a", team_role="account-owner", seat_status="kicked")
+    p.db.update_fields(aid, team_account_id="space-a", team_role="account-owner", owner_ok=1, joined_ok=1)
+    bridge.reconcile_pool_owner_entries(p.settings, p.db)
+    assert p.db.get_account(aid)["owner_ok"] == 0
+    assert team_config.load_all()["accounts"] == p.profiles
+
+
+def test_legacy_primary_owner_links_without_seat_but_repeated_state_reads_are_read_only(pools):
+    p = pools
+    p.db.update_fields(account_id_for_email("peer@example.test"), team_account_id="space-a",
+                       team_role="account-owner", owner_ok=1, joined_ok=1)
+    added = bridge.reconcile_pool_owner_entries(p.settings, p.db)
+    assert len(added) == 1
+    before = deepcopy(team_config.load_all())
+    version = p.db.version()
+    for _ in range(3):
+        assert p.client.get("/api/state").status_code == 200
+    assert team_config.load_all() == before and p.db.version() == version
+
+
 def test_workspace_sync_registers_and_authenticates_local_owners_in_one_click(pools):
     p = pools
     with workspace_reads(p), patch.object(webapp, "sync_mother_snapshot", wraps=bridge.sync_mother_snapshot) as sync:

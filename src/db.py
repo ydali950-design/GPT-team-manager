@@ -1214,9 +1214,48 @@ class AccountDB:
             else:
                 assigns = ", ".join(f"{k} = ?" for k in clean.keys())
                 conn.execute(f"UPDATE seat_credentials SET {assigns} WHERE id = ?", list(clean.values()) + [cid])
+            if fields.get("seat_status") == "kicked":
+                self._clear_kicked_primary(conn, em, wid, now)
         if notify:
             self.notify_change()
         return cid
+
+    @staticmethod
+    def _clear_kicked_primary(conn: sqlite3.Connection, email: str, wid: str, now: str) -> bool:
+        """Retire the primary membership without discarding other active seats or credentials."""
+        row = conn.execute("SELECT id, discovered_workspaces FROM child_accounts WHERE email = ? AND team_account_id = ?",
+                           (email, wid)).fetchone()
+        if row is None:
+            return False
+        remaining = conn.execute(
+            "SELECT * FROM seat_credentials WHERE email = ? AND workspace_id != ? AND seat_status = 'active' "
+            "ORDER BY CASE team_role WHEN 'account-owner' THEN 0 ELSE 1 END, workspace_id LIMIT 1", (email, wid),
+        ).fetchone()
+        seat = dict(remaining) if remaining is not None else {}
+        discovered = [w for w in json.loads(row["discovered_workspaces"] or "[]") if w != wid]
+        owner = int(seat.get("team_role") == "account-owner")
+        conn.execute(
+            "UPDATE child_accounts SET team_profile=?, team_account_id=?, team_user_id=?, team_role=?, team_status=?, "
+            "joined_ok=?, owner_ok=?, discovered_workspaces=?, updated_at=? WHERE id=?",
+            (seat.get("invited_by", ""), seat.get("workspace_id", ""), seat.get("team_user_id", ""),
+             seat.get("team_role", ""), ("owner" if owner else "joined") if seat else "kicked",
+             int(bool(seat)), owner, json.dumps(discovered), now, row["id"]),
+        )
+        return True
+
+    def reconcile_kicked_memberships(self) -> int:
+        """Repair historical primary Owner flags left behind after acknowledged kicks."""
+        changed = 0
+        with self._write_lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT sc.email, sc.workspace_id FROM seat_credentials sc JOIN child_accounts a "
+                "ON a.email=sc.email AND a.team_account_id=sc.workspace_id WHERE sc.seat_status='kicked'"
+            ).fetchall()
+            for row in rows:
+                changed += self._clear_kicked_primary(conn, row["email"], row["workspace_id"], utc_now())
+        if changed:
+            self.notify_change()
+        return changed
 
     def get_seat_credential(self, cred_id: str, *, include_secrets: bool = False) -> dict[str, Any] | None:
         conn = self._conn()
@@ -1411,7 +1450,7 @@ class AccountDB:
                             id, email, password, totp_secret, team_profile, team_account_id,
                             team_role, team_status, rebind_ok, joined_ok, owner_ok, plan_type,
                             status, stage, message, discovered_workspaces, is_protected, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'account-owner', 'owner', ?, ?, 1, 'team', 'success', '所有者就绪', '已并入统一全员 Owner 池', ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'team', ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             aid,
@@ -1420,8 +1459,14 @@ class AccountDB:
                             totp,
                             str(prof_name),
                             wid,
+                            "account-owner" if wid else "",
+                            "owner" if wid else "",
                             rebind_ok,
                             1 if wid else 0,
+                            1 if wid else 0,
+                            "success" if wid else "pending",
+                            "所有者就绪" if wid else "待探测空间",
+                            "已并入统一全员 Owner 池" if wid else "已导入账号，等待探测工作空间",
                             json.dumps([wid] if wid else []),
                             is_prot,
                             now,
@@ -1431,7 +1476,8 @@ class AccountDB:
                     added += 1
                 elif wid and not str(cur["team_account_id"] or "").strip():
                     conn.execute(
-                        "UPDATE child_accounts SET team_profile = ?, team_account_id = ?, joined_ok = 1, owner_ok = 1, updated_at = ? WHERE id = ?",
+                        "UPDATE child_accounts SET team_profile = ?, team_account_id = ?, team_role = 'account-owner', "
+                        "team_status = 'owner', joined_ok = 1, owner_ok = 1, updated_at = ? WHERE id = ?",
                         (str(prof_name), wid, now, str(cur["id"])),
                     )
                     added += 1

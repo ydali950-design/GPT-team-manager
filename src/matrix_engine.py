@@ -32,6 +32,7 @@ from .team_bridge import (
     mother_promote_all,
     pick_mother_candidates,
     query_codex_quota,
+    register_workspace_pool_owners,
     sync_mother_snapshot,
     web_login_and_discover,
 )
@@ -684,7 +685,9 @@ class MatrixEngine:
 
         # Gather all healthy candidate accounts (or strictly selected accounts when account_ids is given)
         candidates_map: dict[str, dict[str, Any]] = {}
-        for r in self.db.list_accounts(filter_mode="all", limit=2000, include_secrets=True, include_logs=False):
+        pool_rows = self.db.list_accounts(filter_mode="all", limit=2000, include_secrets=True, include_logs=False)
+        pool_emails = {r["email"].casefold() for r in pool_rows}
+        for r in pool_rows:
             if selected_id_set and str(r.get("id") or "") not in selected_id_set:
                 continue
             if r.get("password") and r.get("totp_secret") and str(r.get("account_health") or "healthy") == "healthy":
@@ -701,9 +704,12 @@ class MatrixEngine:
                 }
         if not selected_id_set:
             for prof in (team_config.load_all().get("accounts") or {}).values():
-                if not isinstance(prof, dict):
+                if not isinstance(prof, dict) or not prof.get("enabled", True):
                     continue
                 em = str(prof.get("email") or "").strip().casefold()
+                # A legacy entrance must not override a pool account's health or deletion state.
+                if em in pool_emails or self.db.is_locally_deleted(em):
+                    continue
                 if em and em not in candidates_map and prof.get("password") and prof.get("totp"):
                     candidates_map[em] = {
                         "id": account_id_for_email(em),
@@ -817,6 +823,10 @@ class MatrixEngine:
                         team_role=str(res.get("team_role") or "account-owner"),
                         seat_status="active",
                         last_error="",
+                    )
+                    register_workspace_pool_owners(
+                        {"account_id": wid, "members": [{"email": cand["email"], "role": str(res.get("team_role") or "account-owner")}]},
+                        self.settings, self.db,
                     )
                     with lock:
                         joined += 1

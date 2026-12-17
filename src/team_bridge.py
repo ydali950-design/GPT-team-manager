@@ -595,6 +595,28 @@ def register_workspace_pool_owners(snap: Mapping[str, Any], settings: Settings, 
     return added
 
 
+def reconcile_pool_owner_entries(settings: Settings, db: AccountDB) -> list[str]:
+    """Link confirmed local Owner seats without fetching upstream or restoring deleted seats."""
+    db.reconcile_kicked_memberships()
+    seats = db.list_seat_credentials(limit=5000)
+    known = {(s["email"].casefold(), s["workspace_id"]) for s in seats}
+    grouped: dict[str, list[dict[str, str]]] = {}
+    for seat in seats:
+        if seat.get("seat_status") == "active" and seat.get("team_role") == "account-owner" and seat.get("plan_type") != "free":
+            grouped.setdefault(seat["workspace_id"], []).append({"email": seat["email"], "role": "account-owner"})
+    # Older unified accounts may predate the per-workspace seat table.
+    for account in db.list_accounts(limit=2000):
+        wid = str(account.get("team_account_id") or "")
+        if (wid and account.get("joined_ok") and account.get("owner_ok")
+                and account.get("team_role") == "account-owner"
+                and (account["email"].casefold(), wid) not in known):
+            grouped.setdefault(wid, []).append({"email": account["email"], "role": "account-owner"})
+    added: list[str] = []
+    for wid, members in grouped.items():
+        added.extend(register_workspace_pool_owners({"account_id": wid, "members": members}, settings, db))
+    return added
+
+
 def web_login_and_discover(
     *,
     email: str,
@@ -1751,6 +1773,7 @@ def mother_invite_member(
                 upd["team_role"] = role
                 upd["team_status"] = "owner" if role == "account-owner" else "member"
             db.update_fields(str(acc["id"]), **upd)
+            register_workspace_pool_owners({"account_id": wid, "members": [{"email": em, "role": role}]}, settings, db)
         return {"ok": True, "mode": "joined_owner", "email": em, "workspace_id": wid, "team_role": role}
 
     client = Client(profile=prof, router=router)

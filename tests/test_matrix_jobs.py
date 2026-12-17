@@ -85,6 +85,18 @@ def test_fill_restarts_after_stop_and_only_joins_selected_account(fill_job):
     assert job.engine.status()["last_error"] == ""
 
 
+def test_joined_owner_becomes_entrance_even_when_followup_sync_fails(fill_job):
+    job = fill_job
+    job.sync.side_effect = RuntimeError("workspace read unavailable")
+    assert start_fill(job)["started"]
+    job.queued.pop()()
+    state = job.client.get("/api/state").get_json()
+    entries = [m for m in state["mothers"] if m["email"] == "picked@example.test"]
+    assert len(entries) == 1 and entries[0]["account_id"] == "space-a"
+    assert not entries[0].get("synced_at")
+    assert job.engine.status()["last_error"] == ""
+
+
 def test_duplicate_start_is_rejected_before_worker_begins(fill_job):
     assert start_fill(fill_job)["started"]
     assert start_fill(fill_job)["busy"]
