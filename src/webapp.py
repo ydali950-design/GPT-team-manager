@@ -1694,15 +1694,11 @@ def create_app(
             )
             try:
                 existing_s2 = str(r.get("sub2_account_id") or "").strip()
-                if existing_s2:
-                    client.apply_oauth_credentials(existing_s2, oauth)
-                    store.upsert_seat_credential(r["email"], r["workspace_id"], sub2_status="active", sub2_error="")
-                else:
-                    disp = f"{r['email']} ({r['workspace_id'][:8]})"
-                    res = client.create_account_from_oauth_result(oauth, name=disp)
-                    store.upsert_seat_credential(
-                        r["email"], r["workspace_id"], sub2_account_id=str(res.get("id") or ""), sub2_status="active", sub2_error=""
-                    )
+                disp = f"{r['email']} ({r['workspace_id'][:8]})"
+                res = client.push_oauth_result(oauth, existing_account_id=existing_s2, name=disp)
+                store.upsert_seat_credential(
+                    r["email"], r["workspace_id"], sub2_account_id=str(res["id"]), sub2_status="active", sub2_error="",
+                )
                 pushed += 1
             except Exception as exc:
                 store.upsert_seat_credential(r["email"], r["workspace_id"], sub2_status="error", sub2_error=str(exc)[:240])

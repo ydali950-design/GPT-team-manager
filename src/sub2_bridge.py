@@ -5,7 +5,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, urlparse
 
 from curl_cffi import requests as cffi_requests
@@ -179,7 +179,8 @@ class Sub2ApiClient:
             retryable = status in {408, 409, 425, 429, 500, 502, 503, 504}
             raise ProtocolError(
                 f"Sub2API {method.upper()} {norm_path} 失败 HTTP {status}: {text_snip}",
-                code=f"sub2_http_{status}",
+                code=("sub2_account_not_found" if status == 404 and isinstance(payload, dict)
+                      and payload.get("reason") == "ACCOUNT_NOT_FOUND" else f"sub2_http_{status}"),
                 status=status,
                 retryable=retryable,
             )
@@ -204,32 +205,59 @@ class Sub2ApiClient:
         return [dict(item) for item in (raw_items or []) if isinstance(item, dict)]
 
     def list_accounts(self, *, page_size: int = 200) -> list[dict[str, Any]]:
-        payload = self._request_json("GET", f"/api/v1/admin/accounts?page=1&page_size={int(page_size)}")
-        data = payload.get("data")
-        if isinstance(data, dict) and isinstance(data.get("items"), list):
-            return [x for x in data["items"] if isinstance(x, dict)]
-        if isinstance(data, list):
-            return [x for x in data if isinstance(x, dict)]
-        if isinstance(payload.get("items"), list):
-            return [x for x in payload["items"] if isinstance(x, dict)]
-        return []
+        items: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            payload = self._request_json("GET", f"/api/v1/admin/accounts?page={page}&page_size={int(page_size)}")
+            data = payload.get("data", payload)
+            raw_items = data.get("items") if isinstance(data, dict) else data
+            if not isinstance(raw_items, list) or any(not isinstance(x, dict) for x in raw_items):
+                raise ProtocolError("Sub2API 账号列表响应无效，未执行创建", code="sub2_invalid_accounts", retryable=False)
+            items.extend(raw_items)
+            pages = int(data.get("pages") or 1) if isinstance(data, dict) else 1
+            if page >= pages:
+                return items
+            page += 1
 
     def find_existing_account_id(self, *, email: str = "", account_id: str = "") -> str:
         em = str(email or "").strip().casefold()
         wid = str(account_id or "").strip().casefold()
-        if not em and not wid:
+        if not em or not wid:
             return ""
         for it in self.list_accounts(page_size=200):
             if str(it.get("platform") or "").strip().lower() != "openai":
                 continue
+            if it.get("type") != "oauth":
+                continue
             creds = it.get("credentials") if isinstance(it.get("credentials"), dict) else {}
             it_wid = str(creds.get("chatgpt_account_id") or creds.get("account_id") or "").strip().casefold()
             it_em = str(creds.get("email") or "").strip().casefold()
-            it_name = str(it.get("name") or "").strip().casefold()
-            if wid and it_wid == wid:
-                if not em or it_em == em or (em in it_name):
-                    return str(it.get("id") or "").strip()
+            if it_wid == wid and it_em == em:
+                return str(it.get("id") or "").strip()
         return ""
+
+    def push_oauth_result(
+        self, oauth_res: CodexOAuthResult, *, existing_account_id: str = "", name: str = "", extra_notes: str = "",
+    ) -> dict[str, Any]:
+        """Recover an explicitly missing remote account; keep all other failures visible."""
+        aid = str(existing_account_id or "").strip()
+        if aid:
+            try:
+                self.apply_oauth_credentials(aid, oauth_res)
+                return {"id": aid, "updated": True, "message": f"已原地更新 Sub2API #{aid} OAuth 凭证"}
+            except ProtocolError as exc:
+                if exc.code != "sub2_account_not_found":
+                    raise
+            linked_id = self.find_existing_account_id(email=oauth_res.email, account_id=oauth_res.account_id)
+            if linked_id:
+                self.apply_oauth_credentials(linked_id, oauth_res)
+                return {"id": linked_id, "updated": True, "replaced_id": aid,
+                        "message": f"旧 Sub2API #{aid} 已不存在，已重新关联 #{linked_id}"}
+        result = self.create_account_from_oauth_result(oauth_res, name=name, extra_notes=extra_notes)
+        if aid:
+            result["replaced_id"] = aid
+            result["message"] = f"旧 Sub2API #{aid} 已不存在，已重新入池 #{result['id']}"
+        return result
 
     def update_account_groups(self, sub2_account_id: str | int, group_ids: Sequence[int]) -> dict[str, Any]:
         aid = str(sub2_account_id or "").strip()
@@ -297,6 +325,8 @@ class Sub2ApiClient:
             payload = self._request_json("POST", "/api/v1/admin/accounts", body)
             data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
             sub2_id = _first_non_empty(data.get("id"), data.get("account_id"), payload.get("id"))
+            if not sub2_id:
+                raise ProtocolError("Sub2API 创建响应缺少账号 ID", code="sub2_account_id_missing", retryable=False)
             return {"id": sub2_id, "message": f"已入池 Sub2API #{sub2_id}", "raw": payload}
         except ProtocolError as exc:
             if exc.status == 409:
