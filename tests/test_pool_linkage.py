@@ -66,6 +66,7 @@ def test_import_is_immediately_visible_without_workspace_sync(pools, line, wid):
     assert bool(account["owner_ok"]) == bool(wid)
     assert bool(account["joined_ok"]) == bool(wid)
     assert account["is_protected"] == 0
+    assert account["rebind_ok"] == 0  # Importing a secret does not mean 2FA was rotated.
     assert pools.db.get_account_by_email("new@example.test")["id"] in {
         a["id"] for a in pools.client.get("/api/state").get_json()["accounts"]
     }
@@ -83,6 +84,27 @@ def test_save_new_entry_uses_requested_name_and_links_pool(pools):
     assert "saved-entry" in config and "default" not in config
     assert "saved-entry" in pools.settings.mother_profiles()
     assert pools.db.get_account_by_email("saved@example.test")["team_account_id"] == "space-new"
+
+
+def test_later_workspace_import_fills_missing_pool_secrets(pools):
+    p = pools
+    p.client.post("/api/mothers/import", json={"text": "token-entry----new@example.test----space-new----Bearer test-token"})
+    p.client.post("/api/mothers/import", json={"text": "new@example.test----new-password----JBSWY3DPEHPK3PXP"})
+    account = p.db.get_account_by_email("new@example.test", include_secrets=True)
+    assert account["password"] == "new-password" and account["totp_secret"] == "JBSWY3DPEHPK3PXP"
+    assert account["rebind_ok"] == 0
+
+
+def test_imported_password_account_is_processed_by_default_discovery(pools):
+    from unittest.mock import Mock
+    p = pools
+    p.client.post("/api/mothers/import", json={"text": "fresh@example.test----password----JBSWY3DPEHPK3PXP"})
+    account = p.db.get_account_by_email("fresh@example.test")
+    login = Mock(return_value={"access_token": "web-token", "discovered_workspaces": []})
+    engine = MatrixEngine(p.settings, p.db, login_discover_fn=login)
+    result = engine.discover_and_group_accounts([account["id"]], rebind_2fa=False)
+    assert result["processed"] == 1 and result["logged_in"] == 1
+    login.assert_called_once()
 
 
 def test_import_restores_only_explicit_identity_and_preserves_existing_secrets(pools):

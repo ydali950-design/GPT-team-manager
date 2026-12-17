@@ -1438,12 +1438,11 @@ class AccountDB:
                     or ""
                 ).strip()
                 is_prot = 1 if prof.get("protected", True) else 0
-                cur = conn.execute("SELECT id, team_account_id, is_protected FROM child_accounts WHERE email = ?", (email,)).fetchone()
+                cur = conn.execute("SELECT id, team_account_id, is_protected, password, totp_secret FROM child_accounts WHERE email = ?", (email,)).fetchone()
                 if cur is None:
                     aid = account_id_for_email(email)
                     pwd = str(prof.get("password") or "")
                     totp = str(prof.get("totp") or "")
-                    rebind_ok = 1 if (pwd and totp) else 0
                     conn.execute(
                         """
                         INSERT INTO child_accounts (
@@ -1461,7 +1460,7 @@ class AccountDB:
                             wid,
                             "account-owner" if wid else "",
                             "owner" if wid else "",
-                            rebind_ok,
+                            0,
                             1 if wid else 0,
                             1 if wid else 0,
                             "success" if wid else "pending",
@@ -1481,6 +1480,14 @@ class AccountDB:
                         (str(prof_name), wid, now, str(cur["id"])),
                     )
                     added += 1
+                if cur is not None:
+                    missing = {column: str(prof.get(source) or "") for column, source in
+                               (("password", "password"), ("totp_secret", "totp"))
+                               if not cur[column] and prof.get(source)}
+                    if missing:
+                        conn.execute("UPDATE child_accounts SET " + ", ".join(f"{column} = ?" for column in missing)
+                                     + ", updated_at = ? WHERE id = ?", [*missing.values(), now, cur["id"]])
+                        added += 1
                 if wid and not self.is_locally_deleted(email, wid):
                     cid = seat_cred_id(email, wid)
                     aid_link = str(cur["id"]) if cur is not None else account_id_for_email(email)
