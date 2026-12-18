@@ -106,6 +106,7 @@ class Sub2ApiClient:
     """Client for Sub2API OpenAI OAuth creation, in-place credential overwrite, groups, & testing."""
 
     _rate_lock = threading.Lock()
+    _creation_lock = threading.Lock()
     _next_request: dict[str, float] = {}
     _request_interval = 1.0
 
@@ -329,16 +330,26 @@ class Sub2ApiClient:
                         raise exc
                 elif exc.code != "sub2_account_not_found":
                     raise
+        if not str(oauth_res.email or "").strip() or not str(oauth_res.account_id or "").strip():
+            raise ProtocolError("缺少邮箱或空间 ID，无法确认远端账号，未执行创建",
+                                code="sub2_identity_missing", retryable=False)
+        # Account, matrix and automatic jobs use separate clients in the same process.
+        # Keep lookup and creation together so simultaneous pushes cannot both create.
+        with self._creation_lock:
             linked_id = self.find_existing_account_id(email=oauth_res.email, account_id=oauth_res.account_id)
             if linked_id:
                 self.apply_oauth_credentials(linked_id, oauth_res)
-                return {"id": linked_id, "updated": True, "replaced_id": aid,
-                        "message": f"旧 Sub2API #{aid} 已不存在，已重新关联 #{linked_id}"}
-        result = self.create_account_from_oauth_result(oauth_res, name=name, extra_notes=extra_notes)
-        if aid:
-            result["replaced_id"] = aid
-            result["message"] = f"旧 Sub2API #{aid} 已不存在，已重新入池 #{result['id']}"
-        return result
+                result = {"id": linked_id, "updated": True,
+                          "message": f"已关联并更新 Sub2API #{linked_id}"}
+                if aid:
+                    result["replaced_id"] = aid
+                    result["message"] = f"旧 Sub2API #{aid} 已不存在，已重新关联 #{linked_id}"
+                return result
+            result = self.create_account_from_oauth_result(oauth_res, name=name, extra_notes=extra_notes)
+            if aid:
+                result["replaced_id"] = aid
+                result["message"] = f"旧 Sub2API #{aid} 已不存在，已重新入池 #{result['id']}"
+            return result
 
     def update_account_groups(self, sub2_account_id: str | int, group_ids: Sequence[int]) -> dict[str, Any]:
         aid = str(sub2_account_id or "").strip()

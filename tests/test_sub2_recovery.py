@@ -114,7 +114,7 @@ def test_invalid_lookup_response_cannot_trigger_duplicate_creation(oauth):
 
 
 def test_create_without_id_is_not_reported_successful(oauth):
-    client, _ = client_for([("POST", CREATE, 200, {"data": {}})])
+    client, _ = client_for([("GET", LIST, 200, page([])), ("POST", CREATE, 200, {"data": {}})])
     with pytest.raises(ProtocolError) as caught:
         client.push_oauth_result(oauth)
     assert caught.value.code == "sub2_account_id_missing"
@@ -222,3 +222,118 @@ def test_only_documented_apply_error_signature_allows_detail_check(oauth, payloa
     with pytest.raises(ProtocolError):
         client.push_oauth_result(oauth, existing_account_id="648")
     assert len(http.calls) == 1
+
+
+def test_missing_local_mapping_updates_remote_account_on_later_page(oauth):
+    client, http = client_for([
+        ("GET", LIST, 200, page([remote(50, wid="space-b"), remote(51, email="other@example.test"),
+                                remote(52, type="apikey")], pages=2)),
+        ("GET", "/api/v1/admin/accounts?page=2&page_size=200", 200, page([remote(901)], number=2, pages=2)),
+        ("POST", "/api/v1/admin/accounts/901/apply-oauth-credentials", 200, {"data": {"id": 901}}),
+    ])
+    result = client.push_oauth_result(oauth)
+    assert result["id"] == "901" and result["updated"]
+    assert not http.steps and not any(path == CREATE for _, path, _ in http.calls)
+
+
+@pytest.mark.parametrize("status,payload", [(200, {"data": {}}), (401, {}), (403, {}), (429, {}), (500, {})])
+def test_missing_local_mapping_never_creates_after_lookup_failure(oauth, status, payload):
+    client, http = client_for([("GET", LIST, status, payload)])
+    with pytest.raises(ProtocolError):
+        client.push_oauth_result(oauth)
+    assert len(http.calls) == 1 and not http.steps
+    assert http.calls[0][:2] == ("GET", LIST)
+
+
+@pytest.mark.parametrize("field", ["email", "account_id"])
+def test_missing_identity_does_not_create_unmatchable_account(oauth, field):
+    from dataclasses import replace
+    client, http = client_for([])
+    with pytest.raises(ProtocolError) as caught:
+        client.push_oauth_result(replace(oauth, **{field: ""}))
+    assert caught.value.code == "sub2_identity_missing"
+    assert not http.calls
+
+
+def test_missing_local_mapping_creates_only_after_exact_identity_not_found(oauth):
+    client, http = client_for([
+        ("GET", LIST, 200, page([remote(50, wid="space-b"), remote(51, email="other@example.test")])),
+        ("POST", CREATE, 200, {"data": {"id": 900}}),
+    ])
+    assert client.push_oauth_result(oauth)["id"] == "900"
+    assert not http.steps
+
+
+@pytest.mark.parametrize("entry", ["account", "matrix", "automatic"])
+def test_missing_mapping_relinks_and_persists_on_every_push_path(push_context, monkeypatch, entry):
+    ctx = push_context
+    ctx.db.update_fields(ctx.account["id"], sub2_account_id="")
+    ctx.db.upsert_seat_credential(ctx.account["email"], "space-a", sub2_account_id="")
+    client, http = client_for([
+        ("GET", LIST, 200, page([remote(901)])),
+        ("POST", "/api/v1/admin/accounts/901/apply-oauth-credentials", 200, {"data": {"id": 901}}),
+    ])
+    monkeypatch.setattr(sub2_bridge, "Sub2ApiClient", lambda cfg: client)
+    monkeypatch.setattr(webapp, "Sub2ApiClient", lambda cfg: client)
+    scheduler = TeamBatchScheduler(ctx.settings, ctx.db, sub2_client_factory=lambda cfg: client)
+    before_other = ctx.db.get_seat_credential(ctx.other, include_secrets=True)
+    if entry == "account":
+        scheduler._step_push_sub2(ctx.account["id"], retry_limit=0)
+        row = ctx.db.get_account(ctx.account["id"])
+    else:
+        if entry == "matrix":
+            app = webapp.create_app(ctx.settings, db=ctx.db, scheduler=scheduler, matrix_engine=ctx.engine,
+                                   start_auto_manager=False, start_proxy_chain=False)
+            result = app.test_client().post("/api/matrix/push-sub2", json={"ids": [ctx.seat_id]}).get_json()
+        else:
+            result = SeatReconciler(ctx.settings, ctx.db, ctx.engine).push_unpushed_to_sub2(cred_ids=[ctx.seat_id])
+        assert result["pushed"] == 1 and not result["errors"]
+        row = ctx.db.get_seat_credential(ctx.seat_id)
+    assert row["sub2_account_id"] == "901" and row["sub2_status"] == "active"
+    assert ctx.db.get_seat_credential(ctx.other, include_secrets=True) == before_other
+    assert not http.steps
+
+
+def test_concurrent_clients_create_identity_once_then_update(oauth):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    rows, creates, updates = [], [], []
+    barrier = threading.Barrier(4)
+    def request(method, url, **kwargs):
+        path = urlsplit(url).path
+        if method == "GET":
+            payload = page(list(rows))
+            time.sleep(0.03)
+        elif path == CREATE:
+            aid = 900 + len(creates)
+            creates.append(aid)
+            rows.append(remote(aid))
+            payload = {"data": {"id": aid}}
+        else:
+            updates.append(path)
+            payload = {"data": {}}
+        return SimpleNamespace(status_code=200, text=json.dumps(payload), json=lambda: payload)
+    def push(_):
+        client = Sub2ApiClient(Sub2ApiConfig(api_base="https://sub2.example.test"),
+                              http_client=SimpleNamespace(request=request))
+        barrier.wait(timeout=5)
+        return client.push_oauth_result(oauth)["id"]
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(push, range(4)))
+    assert results == ["900"] * 4 and creates == [900]
+    assert updates == ["/api/v1/admin/accounts/900/apply-oauth-credentials"] * 3
+
+
+@pytest.mark.parametrize("status", [400, 404, 405, 422])
+def test_account_push_failure_cannot_fall_back_to_callback_creation(push_context, status):
+    ctx = push_context
+    ctx.db.update_fields(ctx.account["id"], sub2_account_id="")
+    client, http = client_for([("GET", LIST, status, {"message": "lookup failed"})])
+    scheduler = TeamBatchScheduler(ctx.settings, ctx.db, sub2_client_factory=lambda cfg: client)
+    with pytest.raises(ProtocolError) as caught:
+        scheduler._step_push_sub2(ctx.account["id"], retry_limit=0)
+    assert caught.value.status == status
+    assert len(http.calls) == 1 and http.calls[0][:2] == ("GET", LIST)
+    assert ctx.db.get_account(ctx.account["id"])["sub2_account_id"] == ""

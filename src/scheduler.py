@@ -806,23 +806,19 @@ class TeamBatchScheduler:
         if existing_sub2_id and (not oauth.access_token or not oauth.refresh_token):
             raise ProtocolError("缺少 OAuth Token，无法覆写 Sub2API 账号", code="missing_oauth", retryable=False)
 
-        # Try direct create if access+refresh tokens exist, else standard generate-auth-url -> callback
+        # Existing credentials must use the identity-aware push path. A failed lookup
+        # or update must never fall through to a callback that creates another account.
         if oauth.access_token and oauth.refresh_token:
-            try:
-                created = client.push_oauth_result(
-                    oauth,
-                    existing_account_id=existing_sub2_id,
-                    name=email,
-                    extra_notes=f"team={acc.get('team_profile') or ''} role={acc.get('team_role') or ''}".strip(),
-                )
-                sub2_id = str(created.get("id") or "")
-                self.db.update_fields(account_id, sub2_account_id=sub2_id, sub2_status="active", sub2_error="")
-                self.db.append_log(account_id, created.get("message") or f"已直接入池 Sub2API #{sub2_id}", stage="已推Sub2")
-                return
-            except ProtocolError as exc:
-                if existing_sub2_id or exc.status not in {400, 404, 405, 422}:
-                    raise
-                self.db.append_log(account_id, f"直传接口不可用 ({exc.code})，改走 Sub2API OAuth 授权回调入池...")
+            created = client.push_oauth_result(
+                oauth,
+                existing_account_id=existing_sub2_id,
+                name=email,
+                extra_notes=f"team={acc.get('team_profile') or ''} role={acc.get('team_role') or ''}".strip(),
+            )
+            sub2_id = str(created.get("id") or "")
+            self.db.update_fields(account_id, sub2_account_id=sub2_id, sub2_status="active", sub2_error="")
+            self.db.append_log(account_id, created.get("message") or f"已直接入池 Sub2API #{sub2_id}", stage="已推Sub2")
+            return
 
         if not email or not password or not totp:
             raise ProtocolError("缺少账密2FA，无法走 Sub2API 授权回调入池", code="missing_material", retryable=False)
