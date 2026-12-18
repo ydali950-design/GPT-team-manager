@@ -17,6 +17,8 @@ from teamctl.vendor.oauth_protocol import CodexOAuthResult, ProtocolError
 
 
 MISSING = {"code": 404, "message": "account not found", "reason": "ACCOUNT_NOT_FOUND"}
+APPLY_MISSING = {"code": 404, "message": "Account not found"}
+DETAIL = "/api/v1/admin/accounts/648"
 LIST = "/api/v1/admin/accounts?page=1&page_size=200"
 CREATE = "/api/v1/admin/accounts"
 UPDATE = "/api/v1/admin/accounts/648/apply-oauth-credentials"
@@ -139,12 +141,15 @@ def push_context(tmp_path, monkeypatch):
     db.close()
 
 
+@pytest.mark.parametrize("update_payload", [MISSING, APPLY_MISSING])
 @pytest.mark.parametrize("entry", ["account", "matrix", "automatic"])
 @pytest.mark.parametrize("create_status", [200, 503])
-def test_every_push_path_persists_replacement_only_after_success(push_context, monkeypatch, entry, create_status):
+def test_every_push_path_persists_replacement_only_after_success(push_context, monkeypatch, entry, create_status, update_payload):
     ctx = push_context
     client, http = client_for([
-        ("POST", UPDATE, 404, MISSING), ("GET", LIST, 200, page([])),
+        ("POST", UPDATE, 404, update_payload),
+        *([("GET", DETAIL, 404, MISSING)] if update_payload == APPLY_MISSING else []),
+        ("GET", LIST, 200, page([])),
         ("POST", CREATE, create_status, {"data": {"id": 900}} if create_status == 200 else {"message": "unavailable"}),
     ])
     monkeypatch.setattr(sub2_bridge, "Sub2ApiClient", lambda cfg: client)
@@ -173,3 +178,47 @@ def test_every_push_path_persists_replacement_only_after_success(push_context, m
         assert row["sub2_status"] == "active" and row["sub2_error"] == ""
     assert ctx.db.get_seat_credential(ctx.other, include_secrets=True) == before_other
     assert not http.steps
+
+
+def test_apply_missing_without_reason_confirms_detail_then_relinks(oauth):
+    client, http = client_for([
+        ("POST", UPDATE, 404, APPLY_MISSING), ("GET", DETAIL, 404, MISSING),
+        ("GET", LIST, 200, page([remote(901)])),
+        ("POST", "/api/v1/admin/accounts/901/apply-oauth-credentials", 200, {"data": {"id": 901}}),
+    ])
+    result = client.push_oauth_result(oauth, existing_account_id="648")
+    assert result["id"] == "901" and result["replaced_id"] == "648"
+    assert not http.steps
+    assert not any(path == CREATE for _, path, _ in http.calls)
+
+
+@pytest.mark.parametrize("status,payload", [
+    (200, {"data": remote(648)}),
+    (401, {"message": "unauthorized"}),
+    (403, {"message": "forbidden"}),
+    (404, {"message": "route not found"}),
+    (404, APPLY_MISSING),
+    (429, {"message": "rate limited"}),
+    (500, {"message": "internal error"}),
+])
+def test_apply_missing_requires_explicit_detail_confirmation(oauth, status, payload):
+    client, http = client_for([
+        ("POST", UPDATE, 404, APPLY_MISSING), ("GET", DETAIL, status, payload),
+    ])
+    with pytest.raises(ProtocolError) as caught:
+        client.push_oauth_result(oauth, existing_account_id="648")
+    assert caught.value.status == (404 if status == 200 else status)
+    assert len(http.calls) == 2 and not http.steps
+
+
+@pytest.mark.parametrize("payload", [
+    {"code": 404, "message": "Account not found", "reason": "ROUTE_NOT_FOUND"},
+    {"code": 404, "message": "account not found"},
+    {"code": 404, "message": "Account not found elsewhere"},
+    {"code": "404", "message": "Account not found"},
+])
+def test_only_documented_apply_error_signature_allows_detail_check(oauth, payload):
+    client, http = client_for([("POST", UPDATE, 404, payload)])
+    with pytest.raises(ProtocolError):
+        client.push_oauth_result(oauth, existing_account_id="648")
+    assert len(http.calls) == 1

@@ -241,10 +241,18 @@ class Sub2ApiClient:
                 )
             text_snip = safe_sub2_error(msg or raw_text, secrets=secrets)
             retryable = status in {408, 409, 425, 429, 500, 502, 503, 504}
+            error_code = f"sub2_http_{status}"
+            if status == 404 and isinstance(payload, dict):
+                if payload.get("reason") == "ACCOUNT_NOT_FOUND":
+                    error_code = "sub2_account_not_found"
+                elif (payload.get("code") == 404 and payload.get("message") == "Account not found"
+                      and not payload.get("reason")):
+                    # ApplyOAuthCredentials maps every lookup failure to this response.
+                    # Confirm deletion through the detail endpoint before recreating.
+                    error_code = "sub2_account_lookup_failed"
             raise ProtocolError(
                 f"Sub2API {method.upper()} {norm_path} 失败 HTTP {status}: {text_snip}",
-                code=("sub2_account_not_found" if status == 404 and isinstance(payload, dict)
-                      and payload.get("reason") == "ACCOUNT_NOT_FOUND" else f"sub2_http_{status}"),
+                code=error_code,
                 status=status,
                 retryable=retryable,
             )
@@ -310,7 +318,16 @@ class Sub2ApiClient:
                 self.apply_oauth_credentials(aid, oauth_res)
                 return {"id": aid, "updated": True, "message": f"已原地更新 Sub2API #{aid} OAuth 凭证"}
             except ProtocolError as exc:
-                if exc.code != "sub2_account_not_found":
+                if exc.code == "sub2_account_lookup_failed":
+                    try:
+                        self._request_json("GET", f"/api/v1/admin/accounts/{aid}")
+                    except ProtocolError as detail_error:
+                        if detail_error.code != "sub2_account_not_found":
+                            raise
+                    else:
+                        # The account exists; the update failed for another reason.
+                        raise exc
+                elif exc.code != "sub2_account_not_found":
                     raise
             linked_id = self.find_existing_account_id(email=oauth_res.email, account_id=oauth_res.account_id)
             if linked_id:
