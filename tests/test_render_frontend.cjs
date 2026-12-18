@@ -237,6 +237,39 @@ function payload() {
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+for (const control of ["#btnStepSub2", '[data-sel-batch="push_sub2"]']) {
+  test(`${control} sends every checked account even when browser seat data is absent`, async () => {
+    const h = harness(), data = payload();
+    data.accounts.forEach((account) => { account.seat_creds = []; });
+    h.push(data);
+    await h.fire("#chkSelectAll", "change", { checked: true });
+    await h.fire(control);
+    const request = h.pending.find((item) => item.url === "/api/matrix/push-sub2");
+    assert.ok(request);
+    assert.deepEqual(JSON.parse(JSON.stringify(request.options.body)), {
+      account_ids: ["account-0", "account-1"], workspace_id: "", background: true,
+    });
+    request.resolve({ ok: true, started: true, total: 2 });
+    await tick();
+    const refresh = h.pending.filter((item) => item.url.startsWith("/api/state")).at(-1);
+    refresh.resolve(data);
+    await tick();
+  });
+}
+
+test("Sub2 background progress and full result controls stay visible on the account view", () => {
+  const h = harness(), data = payload();
+  data.matrix = { active: true, phase: "push_sub2", message: "推Sub2 100/125 · 成功 95 · 失败 5",
+    sub2_result: { total: 125, processed: 100, pushed: 95, failed: 5, errors: [] } };
+  h.push(data);
+  assert.equal(h.get("#btnSub2Details").hidden, false);
+  assert.equal(h.get("#btnStopMatrix").hidden, false);
+  assert.match(h.get("#matrixStatusPill").textContent, /100\/125/);
+  data.matrix = {};
+  h.push(data);
+  assert.equal(h.get("#btnSub2Details").hidden, true);
+});
+
 test("identical SSE payloads reuse nodes without DOM writes or hidden panel parsing", () => {
   const h = harness(), data = payload();
   const hidden = ["#workspacesGroupWrap", "#mothersTbody", "#matrixTbody", "#proxyNodesGrid", "#autoManageEventsPre"];
