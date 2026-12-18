@@ -46,6 +46,21 @@ class SeatReconciler:
     def stop(self) -> None:
         self.matrix.stop()
 
+    def reserve_run(self) -> bool:
+        """Reserve both engines before a full job is queued or clears cancellation."""
+        if not self.matrix._run_lock.acquire(blocking=False):
+            return False
+        if not self._run_lock.acquire(blocking=False):
+            self.matrix._run_lock.release()
+            return False
+        self.matrix._stop_event.clear()
+        self._set_state(active=True, phase="queued", message="收敛任务准备中...", last_error="")
+        return True
+
+    def release_run(self) -> None:
+        self._run_lock.release()
+        self.matrix._run_lock.release()
+
     def _set_state(self, **kw: Any) -> None:
         with self._lock:
             self._state.update(kw)
@@ -168,13 +183,13 @@ class SeatReconciler:
         concurrency: int = 3,
         workspace_id: str = "",
         ids: list[str] | None = None,
+        _reserved: bool = False,
     ) -> dict[str, Any]:
         """Execute the full 5-phase seat-maximization convergence loop."""
-        if not self._run_lock.acquire(blocking=False):
+        if not _reserved and not self.reserve_run():
             return {"ok": False, "busy": True, "status": self.status()}
 
         do_rebind = self.settings.get_bool("AUTO_REBIND_2FA", False) if rebind_2fa is None else bool(rebind_2fa)
-        self.matrix._stop_event.clear()
         self._set_state(
             active=True,
             phase="probe",
@@ -184,6 +199,8 @@ class SeatReconciler:
             last_error="",
         )
         try:
+            if self.matrix._stop_event.is_set():
+                return self._finish_cancelled()
             # Phase 1: Probe & Discover paid workspaces
             p1 = self.matrix.discover_and_group_accounts(ids or None, rebind_2fa=do_rebind, concurrency=concurrency)
             if self.matrix._stop_event.is_set():
@@ -308,7 +325,7 @@ class SeatReconciler:
             self._set_state(active=False, phase="error", phase_index=0, last_error=str(exc)[:260], message=f"收敛引擎异常: {exc}")
             raise
         finally:
-            self._run_lock.release()
+            self.release_run()
 
     def _finish_cancelled(self) -> dict[str, Any]:
         msg = "收敛任务已手动停止"

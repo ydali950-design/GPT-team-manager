@@ -95,6 +95,13 @@ def build_apply_oauth_payload(res: CodexOAuthResult) -> dict[str, Any]:
     return {"type": "oauth", "credentials": creds}
 
 
+def safe_sub2_error(error: Any, *, secrets: Sequence[str] = ()) -> str:
+    text = str(error)
+    for secret in sorted({str(s) for s in secrets if s}, key=len, reverse=True):
+        text = text.replace(secret, "[已隐藏]").replace(json.dumps(secret)[1:-1], "[已隐藏]")
+    return text[:500]
+
+
 class Sub2ApiClient:
     """Client for Sub2API OpenAI OAuth creation, in-place credential overwrite, groups, & testing."""
 
@@ -182,6 +189,18 @@ class Sub2ApiClient:
         if accept:
             headers["Accept"] = accept
         sess = self._http or self._pooled_session()
+        secrets = [self.cfg.api_key]
+        def collect(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key in {"access_token", "refresh_token", "id_token", "code", "session_id", "state"} and isinstance(item, str):
+                        secrets.append(item)
+                    else:
+                        collect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+        collect(body)
         attempts = max(1, int(self.cfg.retries or 4))
         for attempt in range(attempts):
             self._wait_request_slot(base)
@@ -194,7 +213,7 @@ class Sub2ApiClient:
             except Exception as exc:
                 # A timed-out create may have succeeded. Do not replay it here.
                 raise ProtocolError(
-                    f"Sub2API 请求异常 {method.upper()} {norm_path}: {type(exc).__name__}: {exc}",
+                    f"Sub2API 请求异常 {method.upper()} {norm_path}: {type(exc).__name__}: {safe_sub2_error(exc, secrets=secrets)}",
                     code="sub2_network_error", retryable=True,
                 ) from exc
             if int(getattr(resp, "status_code", 0) or 0) != 429:
@@ -220,7 +239,7 @@ class Sub2ApiClient:
                     payload.get("detail"),
                     payload.get("reason"),
                 )
-            text_snip = msg or raw_text[:280]
+            text_snip = safe_sub2_error(msg or raw_text, secrets=secrets)
             retryable = status in {408, 409, 425, 429, 500, 502, 503, 504}
             raise ProtocolError(
                 f"Sub2API {method.upper()} {norm_path} 失败 HTTP {status}: {text_snip}",

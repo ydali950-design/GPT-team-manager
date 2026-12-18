@@ -59,7 +59,7 @@ from .rebind_service import remaining_seconds
 from .reconciler import SeatReconciler
 from .scheduler import TeamBatchScheduler
 from .sms_bridge import SmsReceiverClient
-from .sub2_bridge import Sub2ApiClient, build_codex_auth_bundle, build_sub2api_export_payload, parse_group_ids
+from .sub2_bridge import Sub2ApiClient, build_codex_auth_bundle, build_sub2api_export_payload, parse_group_ids, safe_sub2_error
 from teamctl.vendor.oauth_protocol import CodexOAuthResult
 from .team_bridge import (
     build_workspaces_summary,
@@ -1017,9 +1017,13 @@ def create_app(
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "concurrency 必须为数字"}), 400
 
+        if not reconciler.reserve_run():
+            return jsonify({"ok": True, "busy": True, "reconciler": reconciler.status(), "matrix": matrix.status()})
+
         def _bg():
             try:
                 reconciler.run_full(
+                    _reserved=True,
                     allow_cross_join=allow_cross,
                     rebind_2fa=rebind_2fa,
                     kick_on_quota_exhausted=kick_quota,
@@ -1031,7 +1035,12 @@ def create_app(
             except Exception as exc:
                 reconciler._set_state(active=False, phase="error", last_error=str(exc)[:260], message=f"收敛异常: {exc}")
 
-        threading.Thread(target=_bg, name="SeatReconciler", daemon=True).start()
+        try:
+            threading.Thread(target=_bg, name="SeatReconciler", daemon=True).start()
+        except Exception:
+            reconciler.release_run()
+            reconciler._set_state(active=False, phase="error", last_error="收敛线程启动失败")
+            raise
         return jsonify({"ok": True, "started": True, "reconciler": reconciler.status()})
 
     @app.route("/api/reconcile/stop", methods=["POST"])
@@ -1494,7 +1503,10 @@ def create_app(
 
         # Reserve the job before starting its thread. Clear an old stop request
         # here, so a new stop arriving after acceptance cannot be erased later.
-        if mode != "full":
+        if mode == "full":
+            if not reconciler.reserve_run():
+                return jsonify({"ok": True, "busy": True, "matrix": matrix.status()})
+        else:
             if not matrix._run_lock.acquire(blocking=False):
                 return jsonify({"ok": True, "busy": True, "matrix": matrix.status()})
             matrix._stop_event.clear()
@@ -1510,6 +1522,7 @@ def create_app(
                     return
                 if mode == "full":
                     reconciler.run_full(
+                        _reserved=True,
                         allow_cross_join=allow_cross,
                         rebind_2fa=rebind_2fa,
                         kick_on_quota_exhausted=kick_quota,
@@ -1600,7 +1613,10 @@ def create_app(
         try:
             threading.Thread(target=_bg, name=f"MatrixRun-{mode}", daemon=True).start()
         except Exception:
-            if mode != "full":
+            if mode == "full":
+                reconciler.release_run()
+                reconciler._set_state(active=False, phase="error", last_error="任务线程启动失败，请重试")
+            else:
                 matrix._run_lock.release()
                 matrix._set_state(active=False, phase="error", last_error="任务线程启动失败，请重试")
             raise
@@ -1710,7 +1726,8 @@ def create_app(
                       "selected_accounts": len(account_ids), "skipped_accounts": len(account_skips),
                       "skipped": len(skipped_details), "cancelled": 0, "errors": [],
                       "skipped_details": account_skips + skipped_details}
-            client = Sub2ApiClient(runner.sub2_config())
+            cfg = runner.sub2_config()
+            client = Sub2ApiClient(cfg)
             matrix._stop_event.clear()
             client.cancel_event = matrix._stop_event
             matrix._set_state(active=True, phase="push_sub2", message=f"推送 Sub2API 准备中 · 共 {len(targets)} 份凭证",
@@ -1756,10 +1773,11 @@ def create_app(
                     except Exception as exc:
                         if getattr(exc, "code", "") == "sub2_cancelled":
                             break
+                        error = safe_sub2_error(exc, secrets=[oauth.access_token, oauth.refresh_token, oauth.id_token, cfg.api_key])
                         if store.get_seat_credential(r["id"]):
-                            store.upsert_seat_credential(r["email"], r["workspace_id"], sub2_status="error", sub2_error=str(exc)[:240])
+                            store.upsert_seat_credential(r["email"], r["workspace_id"], sub2_status="error", sub2_error=error[:240])
                         result["failed"] += 1
-                        result["errors"].append(f"{r['email']} ({r['workspace_id'][:8]}): {exc}")
+                        result["errors"].append(f"{r['email']} ({r['workspace_id'][:8]}): {error}")
                     result["processed"] += 1
                     publish_progress()
                 result["cancelled"] = result["total"] - result["processed"]
