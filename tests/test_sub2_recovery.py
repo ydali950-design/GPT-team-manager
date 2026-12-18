@@ -47,7 +47,13 @@ class ScriptedHTTP:
 
 def client_for(steps):
     http = ScriptedHTTP(steps)
-    return Sub2ApiClient(Sub2ApiConfig(api_base="https://sub2.example.test"), http_client=http), http
+    return Sub2ApiClient(Sub2ApiConfig(api_base="https://sub2.example.test", retries=1), http_client=http), http
+
+
+@pytest.fixture(autouse=True)
+def no_request_delay(monkeypatch):
+    monkeypatch.setattr(Sub2ApiClient, "_request_interval", 0)
+    monkeypatch.setattr(Sub2ApiClient, "_next_request", {})
 
 
 @pytest.fixture

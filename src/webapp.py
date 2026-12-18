@@ -1660,49 +1660,131 @@ def create_app(
     @app.route("/api/matrix/push-sub2", methods=["POST"])
     def api_matrix_push_sub2():
         body = request.get_json(silent=True) or {}
-        ids = [str(i).strip() for i in (body.get("ids") or []) if str(i).strip()]
+        for field in ("ids", "account_ids"):
+            if field in body and (not isinstance(body[field], list) or
+                                  any(not isinstance(x, str) or not x.strip() for x in body[field])):
+                return jsonify({"ok": False, "error": f"{field} 必须是有效 ID 数组"}), 400
+        ids = list(dict.fromkeys(body.get("ids") or []))
+        account_ids = list(dict.fromkeys(body.get("account_ids") or []))
+        if "account_ids" in body and (not account_ids or ids):
+            return jsonify({"ok": False, "error": "请选择账户，且不能同时指定空间凭证 ID"}), 400
         ws = str(body.get("workspace_id") or "").strip()
-        rows = (
-            store.list_seat_credentials_by_ids(ids, include_secrets=True)
-            if ids
-            else store.list_seat_credentials(workspace_id=ws, status="with_oauth", limit=2000, include_secrets=True)
-        )
-        targets = [
-            r
-            for r in rows
-            if r.get("seat_status") == "active"
-            and str(r.get("plan_type") or "").strip().lower() != "free"
-            and r.get("access_token")
-            and r.get("refresh_token")
-        ]
-        if not targets:
-            return jsonify({"ok": False, "error": "没有可推送的矩阵 OAuth 凭证"}), 400
-        cfg = runner.sub2_config()
-        client = Sub2ApiClient(cfg)
-        pushed = 0
-        errors: list[str] = []
-        for r in targets:
-            oauth = CodexOAuthResult(
-                email=r["email"],
-                access_token=r["access_token"],
-                refresh_token=r["refresh_token"],
-                id_token=r.get("id_token") or "",
-                account_id=r["workspace_id"],
-                plan_type=r.get("plan_type") or "team",
-                expires_at=r.get("expires_at") or "",
-                last_refresh=r.get("last_refresh") or "",
-            )
+        if runner.batch_state().get("active") or reconciler.status().get("active") or matrix.status().get("active"):
+            return jsonify({"ok": False, "busy": True, "error": "当前有任务运行，请等待完成后推送"}), 409
+        if not matrix._run_lock.acquire(blocking=False):
+            return jsonify({"ok": False, "busy": True, "error": "当前有矩阵任务运行，请稍后推送"}), 409
+        background = body.get("background") is True
+        try:
+            account_skips = []
+            if account_ids:
+                accounts = store.list_accounts_by_ids(account_ids)
+                found = {a["id"] for a in accounts}
+                account_skips.extend(f"{aid}: 账户已不存在" for aid in account_ids if aid not in found)
+                rows = []
+                for acc in accounts:
+                    seats = store.list_seat_credentials(email=acc["email"], workspace_id=ws,
+                                                        limit=None, include_secrets=True)
+                    rows.extend(seats)
+                    if not any(r.get("seat_status") == "active" and r.get("plan_type") != "free"
+                               and r.get("access_token") and r.get("refresh_token") for r in seats):
+                        account_skips.append(f"{acc['email']}: 当前范围内没有有效的付费空间 OAuth 凭证")
+            else:
+                rows = (store.list_seat_credentials_by_ids(ids, include_secrets=True) if ids else
+                        store.list_seat_credentials(workspace_id=ws, limit=None, include_secrets=True))
+            targets, skipped_details = [], []
+            for row in rows:
+                reason = ""
+                if row.get("seat_status") != "active":
+                    reason = "席位非有效状态"
+                elif str(row.get("plan_type") or "").strip().lower() == "free":
+                    reason = "免费空间"
+                elif not row.get("access_token") or not row.get("refresh_token"):
+                    reason = "缺少完整 OAuth 凭证"
+                if reason:
+                    skipped_details.append(f"{row['email']} ({row['workspace_id'][:8]}): {reason}")
+                else:
+                    targets.append(row)
+            found_ids = {r["id"] for r in rows}
+            skipped_details.extend(f"{cid}: 凭证已不存在" for cid in ids if cid not in found_ids)
+            result = {"ok": True, "pushed": 0, "failed": 0, "processed": 0, "total": len(targets),
+                      "selected_accounts": len(account_ids), "skipped_accounts": len(account_skips),
+                      "skipped": len(skipped_details), "cancelled": 0, "errors": [],
+                      "skipped_details": account_skips + skipped_details}
+            client = Sub2ApiClient(runner.sub2_config())
+            matrix._stop_event.clear()
+            client.cancel_event = matrix._stop_event
+            matrix._set_state(active=True, phase="push_sub2", message=f"推送 Sub2API 准备中 · 共 {len(targets)} 份凭证",
+                              last_error="", last_summary="", last_run_at=utc_now(), sub2_result=result)
+        except Exception:
+            matrix._run_lock.release()
+            raise
+
+        def publish_progress(extra=""):
+            msg = (f"推Sub2 {result['processed']}/{result['total']} · 成功 {result['pushed']} · 失败 {result['failed']}"
+                   f" · 跳过凭证 {result['skipped']} · 无可推凭证账户 {result['skipped_accounts']}")
+            matrix._set_state(message=msg + extra, sub2_result={**result, "errors": list(result["errors"])})
+            return msg
+
+        client.on_rate_limit = lambda delay, attempt: publish_progress(f" · 触发限流，等待 {int(delay)} 秒后重试（{attempt}）")
+
+        def push():
             try:
-                existing_s2 = str(r.get("sub2_account_id") or "").strip()
-                disp = f"{r['email']} ({r['workspace_id'][:8]})"
-                res = client.push_oauth_result(oauth, existing_account_id=existing_s2, name=disp)
-                store.upsert_seat_credential(
-                    r["email"], r["workspace_id"], sub2_account_id=str(res["id"]), sub2_status="active", sub2_error="",
-                )
-                pushed += 1
+                for row in targets:
+                    if matrix._stop_event.is_set():
+                        break
+                    # Recheck before sending: a queued account may have been deleted or kicked.
+                    r = store.get_seat_credential(row["id"], include_secrets=True)
+                    if not r or r.get("seat_status") != "active":
+                        result["skipped"] += 1
+                        result["skipped_details"].append(f"{row['email']}: 推送前已删除或移出空间")
+                        result["processed"] += 1
+                        publish_progress()
+                        continue
+                    oauth = CodexOAuthResult(
+                        email=r["email"], access_token=r["access_token"], refresh_token=r["refresh_token"],
+                        id_token=r.get("id_token") or "", account_id=r["workspace_id"],
+                        plan_type=r.get("plan_type") or "team", expires_at=r.get("expires_at") or "",
+                        last_refresh=r.get("last_refresh") or "",
+                    )
+                    try:
+                        res = client.push_oauth_result(oauth, existing_account_id=str(r.get("sub2_account_id") or ""),
+                                                       name=f"{r['email']} ({r['workspace_id'][:8]})")
+                        if store.get_seat_credential(r["id"]):
+                            store.upsert_seat_credential(r["email"], r["workspace_id"], sub2_account_id=str(res["id"]),
+                                                         sub2_status="active", sub2_error="")
+                        result["pushed"] += 1
+                    except Exception as exc:
+                        if getattr(exc, "code", "") == "sub2_cancelled":
+                            break
+                        if store.get_seat_credential(r["id"]):
+                            store.upsert_seat_credential(r["email"], r["workspace_id"], sub2_status="error", sub2_error=str(exc)[:240])
+                        result["failed"] += 1
+                        result["errors"].append(f"{r['email']} ({r['workspace_id'][:8]}): {exc}")
+                    result["processed"] += 1
+                    publish_progress()
+                result["cancelled"] = result["total"] - result["processed"]
+                result["ok"] = result["failed"] == 0 and result["cancelled"] == 0
+                msg = publish_progress()
+                if result["cancelled"]:
+                    msg += f" · 已停止，剩余 {result['cancelled']} 份未推送"
+                matrix._set_state(active=False, phase="stopped" if result["cancelled"] else "idle",
+                                  message=msg, last_summary=msg, last_error="推送存在失败，请查看推送明细" if result["failed"] else "")
+                return result
             except Exception as exc:
-                store.upsert_seat_credential(r["email"], r["workspace_id"], sub2_status="error", sub2_error=str(exc)[:240])
-                errors.append(f"{r['email']} ({r['workspace_id'][:8]}): {exc}")
-        return jsonify({"ok": len(errors) == 0, "pushed": pushed, "total": len(targets), "errors": errors[:20]})
+                matrix._set_state(active=False, phase="error", last_error=str(exc)[:260], message="Sub2API 推送异常")
+                raise
+            finally:
+                matrix._run_lock.release()
+
+        if background:
+            try:
+                threading.Thread(target=push, name="Sub2Push", daemon=True).start()
+            except Exception:
+                matrix._run_lock.release()
+                matrix._set_state(active=False, phase="error", last_error="推送线程启动失败")
+                raise
+            return jsonify({"ok": True, "started": True, "total": len(targets), "skipped": result["skipped"],
+                            "skipped_accounts": result["skipped_accounts"]})
+        return jsonify(push())
 
     return app

@@ -408,6 +408,7 @@
     setProperty(cntBadge, "textContent", String(mStats.active ?? rows.length));
 
     const mxPill = $("#matrixStatusPill");
+    setProperty($("#btnSub2Details"), "hidden", !mx.sub2_result);
     const stopMxBtn = $("#btnStopMatrix");
     setProperty(stopMxBtn, "hidden", !mx.active);
     if (mxPill) {
@@ -1930,31 +1931,28 @@
     $("#btnStepSms")?.addEventListener("click", () => runBatch("sms").catch((e) => showToast(e.message, "err")));
     $("#btnStepJoin")?.addEventListener("click", () => runBatch("join_team").catch((e) => showToast(e.message, "err")));
     $("#btnStepQuota")?.addEventListener("click", () => runBatch("quota").catch((e) => showToast(e.message, "err")));
-    async function pushAccountIdsToSub2(accountIds = []) {
-      let credIds = [];
-      if (accountIds.length > 0) {
-        const picked = new Set(accountIds);
-        for (const a of state.accounts || []) {
-          if (!picked.has(a.id)) continue;
-          for (const c of a.seat_creds || []) {
-            if (c.seat_status !== "kicked" && c.has_oauth) credIds.push(c.id);
-          }
-        }
-        if (!credIds.length) {
-          return showToast("所选账号暂无可推送的付费空间 OAuth 凭证", "err");
-        }
-      }
-      showToast(credIds.length ? `正在推送已选账号的 ${credIds.length} 份空间凭证到 Sub2API...` : "正在推送全部付费空间 Codex 凭证到 Sub2API...");
-      const r = await api("/api/matrix/push-sub2", {
-        method: "POST",
-        body: { ids: credIds, workspace_id: state.workspaceFilter || "" },
-      });
-      showToast(
-        `已推送 ${r.pushed || 0}/${r.total || 0} 份 Codex 凭证到 Sub2API${(r.errors || []).length ? `（失败 ${r.errors.length}）` : ""}`,
-        (r.errors || []).length ? "err" : "ok"
-      );
+    async function pushSub2(body) {
+      const r = await api("/api/matrix/push-sub2", { method: "POST", body: { ...body, background: true } });
+      showToast(`已开始后台推送 ${r.total || 0} 份凭证，可查看实时进度和推送明细`);
       await fetchState();
     }
+
+    async function pushAccountIdsToSub2(accountIds = []) {
+      await pushSub2({
+        ...(accountIds.length ? { account_ids: accountIds } : {}),
+        workspace_id: state.workspaceFilter || "",
+      });
+    }
+
+    $("#btnSub2Details")?.addEventListener("click", () => {
+      const r = state.matrix?.sub2_result;
+      if (!r) return;
+      const text = `凭证处理 ${r.processed}/${r.total} · 成功 ${r.pushed} · 失败 ${r.failed} · 跳过 ${r.skipped}`
+        + `\n勾选账户 ${r.selected_accounts} · 无可推凭证账户 ${r.skipped_accounts} · 停止后未推送 ${r.cancelled}`
+        + (r.errors?.length ? `\n\n失败明细：\n${r.errors.join("\n")}` : "")
+        + (r.skipped_details?.length ? `\n\n跳过原因：\n${r.skipped_details.join("\n")}` : "");
+      uiConfirm(text, "Sub2API 推送明细", false);
+    });
 
     $("#btnStepSub2")?.addEventListener("click", () => {
       pushAccountIdsToSub2(Array.from(state.selectedIds)).catch((e) => showToast(e.message, "err"));
@@ -2586,13 +2584,7 @@
 
     $("#btnPushMatrixSub2")?.addEventListener("click", async () => {
       try {
-        showToast("正在推送矩阵 Codex 凭证到 Sub2API...");
-        const r = await api("/api/matrix/push-sub2", {
-          method: "POST",
-          body: { ids: Array.from(state.selectedMatrixIds), workspace_id: state.workspaceFilter || "" },
-        });
-        showToast(`矩阵已推送 ${r.pushed || 0}/${r.total || 0} 条到 Sub2API`, (r.errors || []).length ? "err" : "ok");
-        await fetchState();
+        await pushSub2({ ids: Array.from(state.selectedMatrixIds), workspace_id: state.workspaceFilter || "" });
       } catch (e) {
         showToast(e.message, "err");
       }
@@ -2613,9 +2605,7 @@
           showToast("已触发获取该空间 Codex 凭证");
           await fetchState();
         } else if (act === "push-one") {
-          const r = await api("/api/matrix/push-sub2", { method: "POST", body: { ids: [cid] } });
-          showToast(`已推送 Sub2API (${r.pushed || 0})`, (r.errors || []).length ? "err" : "ok");
-          await fetchState();
+          await pushSub2({ ids: [cid] });
         } else if (act === "export-one") {
           await exportMatrixIds([cid]);
         }

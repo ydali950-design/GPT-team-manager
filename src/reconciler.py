@@ -127,6 +127,7 @@ class SeatReconciler:
         if not targets:
             return {"pushed": 0, "total": 0, "errors": []}
         client = Sub2ApiClient(cfg)
+        client.cancel_event = self.matrix._stop_event
         pushed = 0
         errors: list[str] = []
         for r in targets:
@@ -151,9 +152,11 @@ class SeatReconciler:
                 )
                 pushed += 1
             except Exception as exc:
+                if getattr(exc, "code", "") == "sub2_cancelled":
+                    break
                 self.db.upsert_seat_credential(r["email"], r["workspace_id"], sub2_status="error", sub2_error=str(exc)[:240])
                 errors.append(f"{r['email']} ({r['workspace_id'][:8]}): {exc}")
-        return {"pushed": pushed, "total": len(targets), "errors": errors[:20]}
+        return {"pushed": pushed, "total": len(targets), "failed": len(errors), "errors": errors}
 
     def run_full(
         self,

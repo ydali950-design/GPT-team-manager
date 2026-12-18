@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, urlparse
 
@@ -96,10 +98,45 @@ def build_apply_oauth_payload(res: CodexOAuthResult) -> dict[str, Any]:
 class Sub2ApiClient:
     """Client for Sub2API OpenAI OAuth creation, in-place credential overwrite, groups, & testing."""
 
+    _rate_lock = threading.Lock()
+    _next_request: dict[str, float] = {}
+    _request_interval = 1.0
+
     def __init__(self, cfg: Sub2ApiConfig, *, http_client: Any = None):
         self.cfg = cfg
         self._http = http_client
         self._local = threading.local()
+        self.cancel_event: threading.Event | None = None
+        self.on_rate_limit: Callable[[float, int], None] | None = None
+
+    def _wait_request_slot(self, base: str) -> None:
+        # All clients in this process share the same server request budget.
+        while True:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                raise ProtocolError("Sub2API 推送已停止", code="sub2_cancelled", retryable=False)
+            with self._rate_lock:
+                now = time.monotonic()
+                delay = self._next_request.get(base, 0) - now
+                if delay <= 0:
+                    self._next_request[base] = now + self._request_interval
+                    return
+            if self.cancel_event is not None:
+                self.cancel_event.wait(min(delay, 1.0))
+            else:
+                time.sleep(delay)
+
+    @staticmethod
+    def _retry_after(resp: Any, attempt: int) -> float:
+        value = str((getattr(resp, "headers", None) or {}).get("Retry-After", "")).strip()
+        try:
+            delay = float(value)
+        except ValueError:
+            try:
+                delay = parsedate_to_datetime(value).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                # No server hint: wait a full minute, then increase the cooldown.
+                delay = 60.0 * (2 ** min(attempt, 2))
+        return max(1.0, delay) if math.isfinite(delay) else 60.0
 
     def _pooled_session(self):
         sess = getattr(self._local, "sess", None)
@@ -145,20 +182,28 @@ class Sub2ApiClient:
         if accept:
             headers["Accept"] = accept
         sess = self._http or self._pooled_session()
-        try:
-            resp = sess.request(
-                method.upper(),
-                url,
-                headers=headers,
-                data=None if body is None else json.dumps(body, ensure_ascii=False),
-                timeout=float(self.cfg.timeout or 20.0),
-            )
-        except Exception as exc:
-            raise ProtocolError(
-                f"Sub2API 请求异常 {method.upper()} {norm_path}: {type(exc).__name__}: {exc}",
-                code="sub2_network_error",
-                retryable=True,
-            ) from exc
+        attempts = max(1, int(self.cfg.retries or 4))
+        for attempt in range(attempts):
+            self._wait_request_slot(base)
+            try:
+                resp = sess.request(
+                    method.upper(), url, headers=headers,
+                    data=None if body is None else json.dumps(body, ensure_ascii=False),
+                    timeout=float(self.cfg.timeout or 20.0),
+                )
+            except Exception as exc:
+                # A timed-out create may have succeeded. Do not replay it here.
+                raise ProtocolError(
+                    f"Sub2API 请求异常 {method.upper()} {norm_path}: {type(exc).__name__}: {exc}",
+                    code="sub2_network_error", retryable=True,
+                ) from exc
+            if int(getattr(resp, "status_code", 0) or 0) != 429:
+                break
+            delay = self._retry_after(resp, attempt)
+            with self._rate_lock:
+                self._next_request[base] = max(self._next_request.get(base, 0), time.monotonic() + delay)
+            if attempt + 1 < attempts and self.on_rate_limit:
+                self.on_rate_limit(delay, attempt + 1)
 
         status = int(getattr(resp, "status_code", 0) or 0)
         raw_text = str(getattr(resp, "text", "") or "")
@@ -422,7 +467,7 @@ class Sub2ApiClient:
                 }
             except ProtocolError as exc:
                 last_exc = exc
-                if attempt >= max_attempts or not exc.retryable:
+                if attempt >= max_attempts or not exc.retryable or exc.status == 429:
                     raise
                 time.sleep(base_delay * attempt)
         raise last_exc or ProtocolError("Sub2API 回调上传失败", code="sub2_failed")

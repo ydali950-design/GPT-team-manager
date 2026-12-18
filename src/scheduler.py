@@ -789,6 +789,7 @@ class TeamBatchScheduler:
         team_wid = str(acc.get("team_account_id") or acc.get("chatgpt_account_id") or "").strip()
         cfg = self.sub2_config()
         client = self._sub2_client_factory(cfg)
+        client.cancel_event = self._stop_event
 
         oauth = CodexOAuthResult(
             email=email,

@@ -1268,7 +1268,7 @@ class AccountDB:
         workspace_id: str = "",
         email: str = "",
         status: str = "",
-        limit: int = 1000,
+        limit: int | None = 1000,
         include_secrets: bool = False,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
@@ -1293,7 +1293,7 @@ class AccountDB:
                 clauses.append("seat_status = ?")
                 params.append(st)
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        lim = max(1, min(5000, int(limit or 1000)))
+        lim = -1 if limit is None else max(1, min(5000, int(limit or 1000)))
         conn = self._conn()
         rows = conn.execute(
             f"""
