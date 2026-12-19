@@ -200,7 +200,7 @@ def test_verification_requires_explicit_boolean_completion_and_long_timeout(time
     assert client.test_account(648)["ok"] is True
     method, path, request = http.calls[0]
     assert (method, path) == ("POST", DETAIL + "/test")
-    assert json.loads(request["data"]) == {}
+    assert json.loads(request["data"]) == {"model_id": "gpt-6-sol"}
     assert request["timeout"] == max(60.0, timeout)
     assert request["headers"]["Accept"] == "text/event-stream, application/json"
     assert client.cfg.timeout == timeout and len(http.calls) == 1

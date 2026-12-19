@@ -489,7 +489,7 @@ class Sub2ApiClient:
         if not aid:
             raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
         _, raw_text, _ = self._request_raw(
-            "POST", f"/api/v1/admin/accounts/{aid}/test", {},
+            "POST", f"/api/v1/admin/accounts/{aid}/test", {"model_id": "gpt-6-sol"},
             accept="text/event-stream, application/json",
             timeout_override=max(60.0, float(self.cfg.timeout or 20.0)),
             extra_secrets=extra_secrets,
