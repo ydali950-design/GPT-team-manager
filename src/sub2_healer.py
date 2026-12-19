@@ -443,6 +443,14 @@ class Sub2Healer:
                 sid = str(result.get("id") or "")
                 if not re.fullmatch(r"[1-9][0-9]*", sid):
                     raise ValueError("远端创建响应缺少有效 ID，请同步核对，未写入本地映射")
+                if not self._unchanged(cfg):
+                    raise ValueError("推送期间目标配置已变化，未绑定旧目标 ID，请同步核对")
+                created = self._classify(client.get_account(sid))
+                if (created["remote_id"] != sid or created["email"] != seat["email"]
+                        or created["workspace_id"] != seat["workspace_id"]):
+                    raise ValueError("远端创建后的身份核对失败，未写入本地映射，请同步核对")
+                if not self._unchanged(cfg):
+                    raise ValueError("推送期间目标配置已变化，未绑定旧目标 ID，请同步核对")
                 if not self.db.bind_sub2_missing_account(seat, sid):
                     raise ValueError("远端已创建，但本地账号已变化，未覆盖新数据，请同步核对")
                 return "succeeded"

@@ -133,6 +133,7 @@ def test_mapping_changed_after_create_is_not_overwritten(case):
     def push(result, *, name, before_create):
         assert before_create()
         case.db.upsert_seat_credential(EMAIL, "space-a", sub2_account_id="999")
+        case.fake.rows.append(remote("201", result.account_id, result.email))
         return {"id": "201"}
     case.fake.push_missing_oauth_result.side_effect = push
     result = run(case)
@@ -213,3 +214,89 @@ def test_missing_inventory_is_invalidated_when_destination_changes(case):
     case.healer.start("sync", background=False)
     case.settings.update_env({"SUB2API_API_BASE": "https://other.example.test"})
     assert case.healer.snapshot()["missing_ready"] is False
+
+
+@pytest.mark.parametrize("data", [
+    {"items": [], "page": 1, "page_size": 200, "total": 201},
+    {"items": [], "page": 1, "page_size": 200, "pages": 1, "total": 2},
+    {"items": [], "page": 2, "page_size": 200, "pages": 2},
+    {"items": [], "page": 1, "page_size": 200, "pages": "1"},
+    {"items": [], "page": 1, "page_size": 200, "pages": 0},
+])
+def test_incomplete_or_invalid_pagination_never_proves_missing(data):
+    client, http = client_for([("GET", LIST, 200, {"code": 0, "data": data})])
+    with pytest.raises(ProtocolError) as err:
+        client.push_missing_oauth_result(oauth(), before_create=lambda: True)
+    assert err.value.code == "sub2_invalid_accounts"
+    assert [c[0] for c in http.calls] == ["GET"]
+
+
+@pytest.mark.parametrize("code", [500, "0", False])
+def test_list_business_error_never_proves_missing(code):
+    client, http = client_for([("GET", LIST, 200, {"code": code, **page([])})])
+    with pytest.raises(ProtocolError):
+        client.push_missing_oauth_result(oauth(), before_create=lambda: True)
+    assert len(http.calls) == 1
+
+
+def test_changed_pagination_total_is_not_treated_as_complete():
+    first, second = page([], pages=2), page([], number=2, pages=1)
+    client, http = client_for([("GET", LIST, 200, first),
+                             ("GET", "/api/v1/admin/accounts?page=2&page_size=200", 200, second)])
+    with pytest.raises(ProtocolError):
+        client.push_missing_oauth_result(oauth(), before_create=lambda: True)
+    assert all(c[0] == "GET" for c in http.calls)
+
+
+def test_create_business_error_never_returns_success_id():
+    client, http = client_for([("GET", LIST, 200, page([])),
+                             ("POST", CREATE, 200, {"code": 500, "data": {"id": 201}})])
+    with pytest.raises(ProtocolError) as err:
+        client.push_missing_oauth_result(oauth(), before_create=lambda: True)
+    assert err.value.code == "sub2_invalid_account"
+
+
+@pytest.mark.parametrize("field,value", [("email", "other@example.test"), ("chatgpt_account_id", "other-space")])
+def test_created_identity_is_verified_before_binding(case, field, value):
+    configure_missing(case)
+    create = case.fake.push_missing_oauth_result.side_effect
+    def push(result, **kwargs):
+        response = create(result, **kwargs)
+        case.fake.rows[-1]["credentials"][field] = value
+        return response
+    case.fake.push_missing_oauth_result.side_effect = push
+    result = run(case)
+    assert result["failed"] == 1 and "身份核对失败" in result["last_error"]
+    assert case.db.get_seat_credential(case.cid)["sub2_account_id"] == "101"
+
+
+@pytest.mark.parametrize("during", ["create", "detail"])
+def test_destination_change_after_create_does_not_bind_old_destination(case, during):
+    configure_missing(case)
+    target = case.fake.push_missing_oauth_result.side_effect if during == "create" else case.fake.get_account
+    def changed(*args, **kwargs):
+        result = target(*args, **kwargs)
+        case.settings.update_env({"SUB2API_API_BASE": "https://other.example.test"})
+        return result
+    if during == "create":
+        case.fake.push_missing_oauth_result.side_effect = changed
+    else:
+        case.fake.get_account = changed
+    result = run(case)
+    assert result["failed"] == 1 and "目标配置已变化" in result["last_error"]
+    assert case.db.get_seat_credential(case.cid)["sub2_account_id"] == "101"
+
+
+def test_final_guard_runs_after_request_slot_wait(monkeypatch):
+    client, http = client_for([("GET", LIST, 200, page([]))])
+    valid, waits = True, 0
+    def wait(base):
+        nonlocal valid, waits
+        waits += 1
+        if waits == 2:
+            valid = False
+    monkeypatch.setattr(client, "_wait_request_slot", wait)
+    with pytest.raises(ProtocolError) as err:
+        client.push_missing_oauth_result(oauth(), before_create=lambda: valid)
+    assert err.value.code == "sub2_push_cancelled" and waits == 2
+    assert [c[0] for c in http.calls] == ["GET"]

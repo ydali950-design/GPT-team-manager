@@ -238,6 +238,7 @@ class Sub2ApiClient:
         accept: str = "application/json",
         timeout_override: float | None = None,
         extra_secrets: Sequence[str] = (),
+        before_request: Callable[[], bool] | None = None,
     ) -> tuple[int, str, dict[str, Any]]:
         base = self._base()
         norm_path = "/" + str(path or "").lstrip("/")
@@ -261,6 +262,8 @@ class Sub2ApiClient:
         attempts = max(1, int(self.cfg.retries or 4))
         for attempt in range(attempts):
             self._wait_request_slot(base)
+            if before_request is not None and not before_request():
+                raise ProtocolError("账号状态或配置已变化，已跳过补推", code="sub2_push_cancelled", retryable=False)
             try:
                 resp = sess.request(
                     method.upper(), url, headers=headers,
@@ -315,8 +318,9 @@ class Sub2ApiClient:
             )
         return status, raw_text, payload if isinstance(payload, dict) else {}
 
-    def _request_json(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        _, _, payload = self._request_raw(method, path, body)
+    def _request_json(self, method: str, path: str, body: dict[str, Any] | None = None, *,
+                      before_request: Callable[[], bool] | None = None) -> dict[str, Any]:
+        _, _, payload = self._request_raw(method, path, body, before_request=before_request)
         return payload
 
     def probe_pool_access(self) -> dict[str, Any]:
@@ -336,15 +340,28 @@ class Sub2ApiClient:
     def list_accounts(self, *, page_size: int = 200) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         page = 1
+        expected_pages, expected_total = None, None
         while True:
             payload = self._request_json("GET", f"/api/v1/admin/accounts?page={page}&page_size={int(page_size)}")
             data = payload.get("data", payload)
-            raw_items = data.get("items") if isinstance(data, dict) else data
-            if not isinstance(raw_items, list) or any(not isinstance(x, dict) for x in raw_items):
+            raw_items = data.get("items") if isinstance(data, dict) else None
+            if (not isinstance(raw_items, list) or any(not isinstance(x, dict) for x in raw_items)
+                    or ("code" in payload and (type(payload["code"]) is not int or payload["code"] != 0))
+                    or type(data.get("pages")) is not int or data["pages"] < page
+                    or type(data.get("page")) is not int or data["page"] != page
+                    or type(data.get("page_size")) is not int or data["page_size"] != page_size
+                    or ("total" in data and (type(data["total"]) is not int or data["total"] < 0))):
                 raise ProtocolError("Sub2API 账号列表响应无效，未执行创建", code="sub2_invalid_accounts", retryable=False)
+            pages, total = data["pages"], data.get("total")
+            if page == 1:
+                expected_pages, expected_total = pages, total
+            if (pages != expected_pages or total != expected_total
+                    or (total is not None and pages != max(1, (total + page_size - 1) // page_size))):
+                raise ProtocolError("Sub2API 分页总数已变化，请重新同步", code="sub2_invalid_accounts", retryable=False)
             items.extend(raw_items)
-            pages = int(data.get("pages") or 1) if isinstance(data, dict) else 1
             if page >= pages:
+                if total is not None and len(items) != total:
+                    raise ProtocolError("Sub2API 分页数据不完整，请重新同步", code="sub2_invalid_accounts", retryable=False)
                 return items
             page += 1
 
@@ -446,7 +463,8 @@ class Sub2ApiClient:
                     raise ProtocolError("远端已存在此邮箱，已跳过补推", code="sub2_account_exists", retryable=False)
             if not before_create():
                 raise ProtocolError("账号状态或配置已变化，已跳过补推", code="sub2_push_cancelled", retryable=False)
-            return self.create_account_from_oauth_result(oauth_res, name=name, update_existing_on_conflict=False)
+            return self.create_account_from_oauth_result(oauth_res, name=name, update_existing_on_conflict=False,
+                                                        before_create=before_create)
 
     def apply_oauth_credentials(
         self, sub2_account_id: str | int, oauth_res: CodexOAuthResult, *, sync_groups: bool = True,
@@ -530,6 +548,7 @@ class Sub2ApiClient:
         name: str = "",
         extra_notes: str = "",
         update_existing_on_conflict: bool = True,
+        before_create: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Try direct admin account creation first (if supported) or fall back cleanly."""
         creds: dict[str, Any] = {
@@ -564,7 +583,9 @@ class Sub2ApiClient:
         if str(self.cfg.proxy_key or "").strip():
             body["proxy_key"] = str(self.cfg.proxy_key).strip()
         try:
-            payload = self._request_json("POST", "/api/v1/admin/accounts", body)
+            payload = self._request_json("POST", "/api/v1/admin/accounts", body, before_request=before_create)
+            if "code" in payload and (type(payload["code"]) is not int or payload["code"] != 0):
+                raise ProtocolError("Sub2API 创建响应未确认成功，请同步核对", code="sub2_invalid_account", retryable=False)
             data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
             sub2_id = _first_non_empty(data.get("id"), data.get("account_id"), payload.get("id"))
             if not sub2_id:
