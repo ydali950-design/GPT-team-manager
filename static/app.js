@@ -47,6 +47,52 @@
 
   const { esc, showToast, copyText, api, uiConfirm, uiPrompt } = window.TeamUI;
 
+  const workbenchOptionsKey = "gptteam.workbenchOptions.v1";
+  const workbenchOptionIds = ["chkAutoRebind2fa", "chkAllowCrossJoin", "chkAutoSub2", "batchConcurrency", "batchRetry"];
+  const workbenchOptions = {};
+  let optionsSaveWarningShown = false;
+
+  function validWorkbenchOption(el, value) {
+    if (el.getAttribute("type") === "checkbox") return typeof value === "boolean";
+    return Number.isInteger(value)
+      && value >= Number(el.getAttribute("min")) && value <= Number(el.getAttribute("max"));
+  }
+
+  function initWorkbenchOptions() {
+    let saved = {};
+    try {
+      const parsed = JSON.parse(window.localStorage.getItem(workbenchOptionsKey) || "{}");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) saved = parsed;
+    } catch (_) {
+      // Storage can be unavailable or contain malformed data; keep the page usable.
+    }
+    for (const id of workbenchOptionIds) {
+      const el = $(`#${id}`);
+      if (!el) continue;
+      const checkbox = el.getAttribute("type") === "checkbox";
+      if (Object.prototype.hasOwnProperty.call(saved, id) && validWorkbenchOption(el, saved[id])) {
+        workbenchOptions[id] = saved[id];
+        el[checkbox ? "checked" : "value"] = checkbox ? saved[id] : String(saved[id]);
+      }
+      const save = () => {
+        if (!checkbox && el.value.trim() === "") return;
+        const value = checkbox ? el.checked : Number(el.value);
+        if (!validWorkbenchOption(el, value)) return;
+        workbenchOptions[id] = value;
+        try {
+          window.localStorage.setItem(workbenchOptionsKey, JSON.stringify(workbenchOptions));
+        } catch (_) {
+          if (!optionsSaveWarningShown) {
+            optionsSaveWarningShown = true;
+            showToast("浏览器无法保存操作选项，刷新后将无法保留本次修改", "err");
+          }
+        }
+      };
+      el.addEventListener("change", save);
+      if (!checkbox) el.addEventListener("input", save);
+    }
+  }
+
   const renderedHtml = new WeakMap();
   const renderedRows = new WeakMap();
 
@@ -1313,7 +1359,9 @@
     if ($("#cfgAutoMatrixMode")) $("#cfgAutoMatrixMode").checked = Boolean(s.AUTO_MATRIX_MODE);
     if ($("#cfgAutoCrossJoin")) $("#cfgAutoCrossJoin").checked = s.AUTO_CROSS_JOIN !== false;
     if ($("#cfgAutoRebind2fa")) $("#cfgAutoRebind2fa").checked = Boolean(s.AUTO_REBIND_2FA);
-    if ($("#chkAutoRebind2fa")) $("#chkAutoRebind2fa").checked = Boolean(s.AUTO_REBIND_2FA);
+    if ($("#chkAutoRebind2fa") && !Object.prototype.hasOwnProperty.call(workbenchOptions, "chkAutoRebind2fa")) {
+      $("#chkAutoRebind2fa").checked = Boolean(s.AUTO_REBIND_2FA);
+    }
     if ($("#cfgAutoKickQuota")) $("#cfgAutoKickQuota").checked = Boolean(s.AUTO_KICK_QUOTA);
     if (res.auto_manage) {
       state.autoManage = res.auto_manage;
@@ -2760,6 +2808,7 @@
     });
   }
 
+  initWorkbenchOptions();
   bindEvents();
   fetchState().catch(() => {});
   loadSettings().catch(() => {});

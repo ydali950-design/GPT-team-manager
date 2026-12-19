@@ -148,7 +148,7 @@ for (const name of ["checked", "disabled", "hidden", "value"]) {
   });
 }
 
-function harness() {
+function harness(storage = new Map()) {
   const document = new Element("document");
   document.document = document;
   document.writes = document.parses = 0;
@@ -167,8 +167,12 @@ function harness() {
     close() {}
     emit(data) { this.listeners.state({ data: JSON.stringify(data) }); }
   }
-  const window = { matrixRenderCalls: 0, TeamUI: {
-    esc: escapeHtml, showToast() {}, copyText: async () => {}, uiConfirm: async () => true,
+  const toasts = [];
+  const window = { matrixRenderCalls: 0, localStorage: {
+    getItem: (key) => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+  }, TeamUI: {
+    esc: escapeHtml, showToast: (...args) => toasts.push(args), copyText: async () => {}, uiConfirm: async () => true,
     uiPrompt: async () => null,
     api: (url, options) => new Promise((resolve, reject) => pending.push({ url, options, resolve, reject })),
   } };
@@ -204,7 +208,7 @@ function harness() {
     }
     return Promise.all(results);
   };
-  return { document, window, get, fire, frames, pending, streams, flush,
+  return { document, window, get, fire, frames, pending, streams, flush, storage, toasts,
     push(data, render = true) { streams.at(-1).emit(data); if (render) flush(); },
     advance(ms) { now += ms; },
   };
@@ -491,4 +495,120 @@ test("sync busy controls survive reuse, modified sections and tab/view changes, 
   assert.equal(flatControl.disabled, false);
   assert.equal(flatControl.textContent, "同步");
   assert.equal(h.get("#btnSyncMothers").disabled, false);
+});
+
+const optionsKey = 'gptteam.workbenchOptions.v1';
+
+test('manual options survive reload including unchecked cross join and zero retries', async () => {
+  const h = harness();
+  await h.fire('#chkAllowCrossJoin', 'change', { checked: false });
+  await h.fire('#chkAutoSub2', 'change', { checked: true });
+  await h.fire('#chkAutoRebind2fa', 'change', { checked: true });
+  await h.fire('#batchConcurrency', 'input', { value: '8' });
+  await h.fire('#batchRetry', 'input', { value: '0' });
+  const reloaded = harness(h.storage);
+  assert.equal(reloaded.get('#chkAllowCrossJoin').checked, false);
+  assert.equal(reloaded.get('#chkAutoSub2').checked, true);
+  assert.equal(reloaded.get('#chkAutoRebind2fa').checked, true);
+  assert.equal(reloaded.get('#batchConcurrency').value, '8');
+  assert.equal(reloaded.get('#batchRetry').value, '0');
+  reloaded.push(payload());
+  assert.equal(reloaded.get('#chkAllowCrossJoin').checked, false);
+  assert.equal(reloaded.get('#chkAutoSub2').checked, true);
+  assert.deepEqual([...h.storage.keys()], [optionsKey]);
+  assert.equal(h.pending.filter(r => r.options?.method === 'POST').length, 0);
+});
+
+test('late and repeated settings loads do not overwrite an explicit manual 2FA choice', async () => {
+  const h = harness();
+  await h.fire('#chkAutoRebind2fa', 'change', { checked: false });
+  h.pending.find(r => r.url === '/api/settings').resolve({ settings: { AUTO_REBIND_2FA: true } });
+  await tick();
+  assert.equal(h.get('#cfgAutoRebind2fa').checked, true);
+  assert.equal(h.get('#chkAutoRebind2fa').checked, false);
+  await h.fire('[data-tab="settings"]');
+  h.pending.filter(r => r.url === '/api/settings').at(-1).resolve({ settings: { AUTO_REBIND_2FA: true } });
+  await tick();
+  assert.equal(h.get('#chkAutoRebind2fa').checked, false);
+  const reloaded = harness(h.storage);
+  reloaded.pending.find(r => r.url === '/api/settings').resolve({ settings: { AUTO_REBIND_2FA: true } });
+  await tick();
+  assert.equal(reloaded.get('#chkAutoRebind2fa').checked, false);
+});
+
+test('without a manual 2FA choice the existing server default still applies', async () => {
+  const h = harness();
+  await h.fire('#batchConcurrency', 'input', { value: '5' });
+  h.pending.find(r => r.url === '/api/settings').resolve({ settings: { AUTO_REBIND_2FA: true } });
+  await tick();
+  assert.equal(h.get('#chkAutoRebind2fa').checked, true);
+  const reloaded = harness(h.storage);
+  reloaded.pending.find(r => r.url === '/api/settings').resolve({ settings: { AUTO_REBIND_2FA: false } });
+  await tick();
+  assert.equal(reloaded.get('#chkAutoRebind2fa').checked, false);
+  assert.equal(reloaded.get('#batchConcurrency').value, '5');
+});
+
+test('malformed storage and invalid option types/ranges preserve template defaults', () => {
+  for (const raw of ['{', 'null', '[]', 'false', JSON.stringify({
+    chkAllowCrossJoin: 'false', chkAutoSub2: 1, batchConcurrency: 65, batchRetry: -1,
+  }), JSON.stringify({ batchConcurrency: 0, batchRetry: 6 }), JSON.stringify({ batchConcurrency: 1.5, batchRetry: '0' })]) {
+    const h = harness(new Map([[optionsKey, raw]]));
+    assert.equal(h.get('#chkAllowCrossJoin').checked, true);
+    assert.equal(h.get('#chkAutoSub2').checked, false);
+    assert.equal(h.get('#batchConcurrency').value, '3');
+    assert.equal(h.get('#batchRetry').value, '2');
+    assert.equal(h.streams.length, 1);
+  }
+});
+
+test('partial numeric edits and invalid input do not replace the last valid saved value', async () => {
+  const h = harness();
+  await h.fire('#batchConcurrency', 'input', { value: '64' });
+  await h.fire('#batchRetry', 'change', { value: '5' });
+  for (const value of ['', '0', '65', '1.5', 'bad']) await h.fire('#batchConcurrency', 'input', { value });
+  for (const value of ['', '-1', '6', '1.5', 'bad']) await h.fire('#batchRetry', 'input', { value });
+  const reloaded = harness(h.storage);
+  assert.equal(reloaded.get('#batchConcurrency').value, '64');
+  assert.equal(reloaded.get('#batchRetry').value, '5');
+});
+
+test('unavailable browser storage leaves actions usable and reports persistence failure once', async () => {
+  const h = harness({ get() { throw new Error('blocked'); }, set() { throw new Error('blocked'); } });
+  await h.fire('#chkAutoRebind2fa', 'change', { checked: false });
+  await h.fire('#chkAutoSub2', 'change', { checked: true });
+  h.pending.find(r => r.url === '/api/settings').resolve({ settings: { AUTO_REBIND_2FA: true } });
+  await tick();
+  assert.equal(h.get('#chkAutoRebind2fa').checked, false);
+  assert.equal(h.get('#chkAutoSub2').checked, true);
+  assert.equal(h.toasts.length, 1);
+  assert.match(h.toasts[0][0], /无法保存操作选项/);
+  assert.equal(h.streams.length, 1);
+});
+
+test('restored manual options are used by task requests', async () => {
+  const storage = new Map([[optionsKey, JSON.stringify({
+    chkAllowCrossJoin: false, chkAutoSub2: true, chkAutoRebind2fa: false, batchConcurrency: 8, batchRetry: 0,
+  })]]);
+  const h = harness(storage);
+  h.push(payload());
+  const full = h.fire('#btnReconcileFull');
+  const request = h.pending.find(r => r.url === '/api/reconcile/run');
+  assert.equal(request.options.body.allow_cross_join, false);
+  assert.equal(request.options.body.auto_sub2, true);
+  assert.equal(request.options.body.rebind_2fa, false);
+  assert.equal(request.options.body.concurrency, 8);
+  request.resolve({ ok: true });
+  await tick();
+  h.pending.filter(r => r.url.startsWith('/api/state')).at(-1).resolve(payload());
+  await full;
+  const batch = h.fire('#btnStepRebind');
+  const batchRequest = h.pending.find(r => r.url === '/api/tasks/start');
+  assert.equal(batchRequest.options.body.auto_sub2, true);
+  assert.equal(batchRequest.options.body.concurrency, 8);
+  assert.equal(batchRequest.options.body.retry_limit, 0);
+  batchRequest.resolve({ queued: 2 });
+  await tick();
+  h.pending.filter(r => r.url.startsWith('/api/state')).at(-1).resolve(payload());
+  await batch;
 });
