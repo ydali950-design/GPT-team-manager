@@ -435,6 +435,20 @@ class AccountDB:
                     deleted_at TEXT NOT NULL,
                     PRIMARY KEY(email, seat_id)
                 );
+                CREATE TABLE IF NOT EXISTS sub2_heal_records (
+                    source TEXT NOT NULL,
+                    remote_id TEXT NOT NULL,
+                    email TEXT NOT NULL DEFAULT '',
+                    workspace_id TEXT NOT NULL DEFAULT '',
+                    cred_id TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'error',
+                    message TEXT NOT NULL DEFAULT '',
+                    schedulable INTEGER NOT NULL DEFAULT 1,
+                    next_attempt_at REAL NOT NULL DEFAULT 0,
+                    last_healed_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(source, remote_id)
+                );
                 """
             )
             cols = {r[1] for r in conn.execute("PRAGMA table_info(child_accounts)").fetchall()}
@@ -463,6 +477,85 @@ class AccountDB:
                 self._list_cache.clear()
             self._change_cond.notify_all()
         return ver
+
+    def list_sub2_heal_records(self, source: str) -> list[dict[str, Any]]:
+        rows = self._conn().execute(
+            "SELECT * FROM sub2_heal_records WHERE source=? ORDER BY email,remote_id", (source,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_sub2_heal_record(self, source: str, remote_id: str, **fields: Any) -> None:
+        allowed = {"email", "workspace_id", "cred_id", "state", "message", "schedulable",
+                   "next_attempt_at", "last_healed_at"}
+        if not source or not remote_id or set(fields) - allowed:
+            raise ValueError("Invalid Sub2 healing record")
+        values = {**fields, "updated_at": utc_now()}
+        with self._write_lock, self._conn() as conn:
+            names = list(values)
+            conn.execute(
+                f"INSERT INTO sub2_heal_records (source,remote_id,{','.join(names)}) "
+                f"VALUES ({','.join('?' for _ in range(len(names) + 2))}) "
+                f"ON CONFLICT(source,remote_id) DO UPDATE SET "
+                + ','.join(f"{name}=excluded.{name}" for name in names),
+                (source, remote_id, *values.values()),
+            )
+        self.notify_change()
+
+    def save_sub2_heal_credentials(self, source: str, remote_id: str, cred_id: str, oauth: Any) -> bool:
+        """Persist a rotated token and its retry phase atomically, never recreate deleted seats."""
+        with self._write_lock, self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            seat = conn.execute("SELECT * FROM seat_credentials WHERE id=?", (cred_id,)).fetchone()
+            if (seat is None or seat["seat_status"] != "active"
+                    or self.is_locally_deleted(seat["email"], seat["workspace_id"])
+                    or seat["email"] != str(oauth.email).strip().casefold()
+                    or seat["workspace_id"] != str(oauth.account_id).strip()
+                    or str(seat["sub2_account_id"] or "") not in ("", remote_id)):
+                return False
+            account = conn.execute("SELECT id FROM child_accounts WHERE email=?", (seat["email"],)).fetchone()
+            record = conn.execute(
+                "SELECT email,workspace_id FROM sub2_heal_records WHERE source=? AND remote_id=?",
+                (source, remote_id),
+            ).fetchone()
+            if (account is None or record is None or record["email"] != seat["email"]
+                    or record["workspace_id"] != seat["workspace_id"]):
+                return False
+            now = utc_now()
+            data = (oauth.access_token, oauth.refresh_token, oauth.id_token, oauth.expires_at,
+                    oauth.last_refresh or now, now)
+            conn.execute(
+                "UPDATE seat_credentials SET access_token=?,refresh_token=?,id_token=?,expires_at=?,"
+                "last_refresh=?,updated_at=? WHERE id=?", (*data, cred_id),
+            )
+            conn.execute(
+                "UPDATE child_accounts SET access_token=?,refresh_token=?,id_token=?,expires_at=?,"
+                "last_refresh=?,updated_at=? WHERE email=? AND team_account_id=?",
+                (*data, seat["email"], seat["workspace_id"]),
+            )
+            conn.execute(
+                "UPDATE sub2_heal_records SET state='pending_apply',message='新凭证已保存，等待回写',"
+                "next_attempt_at=0,updated_at=? WHERE source=? AND remote_id=?", (now, source, remote_id),
+            )
+        self.notify_change()
+        return True
+
+    def mark_sub2_heal_applied(self, source: str, remote_id: str, cred_id: str) -> bool:
+        with self._write_lock, self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            seat = conn.execute("SELECT * FROM seat_credentials WHERE id=?", (cred_id,)).fetchone()
+            if (seat is None or seat["seat_status"] != "active"
+                    or self.is_locally_deleted(seat["email"], seat["workspace_id"])):
+                return False
+            now = utc_now()
+            conn.execute("UPDATE seat_credentials SET sub2_account_id=?,sub2_status='active',sub2_error='',"
+                         "updated_at=? WHERE id=?", (remote_id, now, cred_id))
+            conn.execute("UPDATE child_accounts SET sub2_account_id=?,sub2_status='active',sub2_error='',"
+                         "updated_at=? WHERE email=? AND team_account_id=?",
+                         (remote_id, now, seat["email"], seat["workspace_id"]))
+            conn.execute("UPDATE sub2_heal_records SET state='pending_verification',message='凭证已回写，等待验证',"
+                         "next_attempt_at=0,updated_at=? WHERE source=? AND remote_id=?", (now, source, remote_id))
+        self.notify_change()
+        return True
 
     def version(self) -> int:
         with self._change_cond:
