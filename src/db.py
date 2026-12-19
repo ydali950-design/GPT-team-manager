@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -534,11 +535,10 @@ class AccountDB:
                 or any(not isinstance(expected_account.get(key), str) for key in account_keys)
                 or not isinstance(source, str) or not source.strip()
                 or not isinstance(run_id, str) or not run_id.strip()
-                or not isinstance(remote_id, str) or not remote_id.isascii() or not remote_id.isdecimal()):
+                or not isinstance(remote_id, str) or re.fullmatch(r"[1-9][0-9]*", remote_id) is None):
             return 0
         old_id = expected_seat["sub2_account_id"]
-        if (not old_id.isascii() or not old_id.isdecimal()
-                or old_id.lstrip("0") == remote_id.lstrip("0")):
+        if re.fullmatch(r"[1-9][0-9]*", old_id) is None or old_id == remote_id:
             return 0
         with self._write_lock, self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -549,7 +549,7 @@ class AccountDB:
                     or any(account[key] != expected_account[key] for key in account_keys)
                     or not seat["email"] or not seat["workspace_id"]
                     or seat["email"] != account["email"]
-                    or seat["seat_status"] != "active" or account["status"] == "running"
+                    or seat["seat_status"] != "active" or account["status"] in ("running", "queued", "retry_wait")
                     or conn.execute(
                         "SELECT 1 FROM local_deletions WHERE email=? AND seat_id IN ('',?) LIMIT 1",
                         (seat["email"], seat["id"]),
@@ -615,7 +615,7 @@ class AccountDB:
                     or seat["email"] != audit["email"] or seat["workspace_id"] != audit["workspace_id"]
                     or account["email"] != audit["email"]
                     or account["team_account_id"] != audit["account_workspace_id"]
-                    or seat["seat_status"] != "active" or account["status"] == "running"
+                    or seat["seat_status"] != "active" or account["status"] in ("running", "queued", "retry_wait")
                     or conn.execute(
                         "SELECT 1 FROM local_deletions WHERE email=? AND seat_id IN ('',?) LIMIT 1",
                         (audit["email"], audit["cred_id"]),

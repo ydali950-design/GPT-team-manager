@@ -199,6 +199,42 @@ def test_concurrent_writer_is_observed_after_immediate_transaction_lock(stored):
     assert db.list_sub2_mapping_audit(SOURCE) == []
 
 
+@pytest.mark.parametrize("operation", ["repair", "rollback"])
+@pytest.mark.parametrize("status", ["running", "queued", "retry_wait"])
+def test_job_status_changed_during_transaction_wait_blocks_operation(stored, operation, status):
+    db, aid, _ = stored
+    audit_id = repair(stored) if operation == "rollback" else 0
+    expected = snapshot(stored)
+    before = rows(stored)
+    audit = db.list_sub2_mapping_audit(SOURCE)
+    version = db.version()
+    entered = threading.Event()
+
+    def attempt():
+        conn = db._conn()
+        conn.set_trace_callback(lambda sql: entered.set() if sql == "BEGIN IMMEDIATE" else None)
+        try:
+            if operation == "rollback":
+                return db.rollback_sub2_mapping(audit_id, SOURCE)
+            return db.repair_sub2_mapping(SOURCE, *expected, NEW_ID, run_id=RUN_ID)
+        finally:
+            conn.set_trace_callback(None)
+
+    with sqlite3.connect(db.db_path) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE child_accounts SET status=? WHERE id=?", (status, aid))
+        future = pool.submit(attempt)
+        try:
+            assert entered.wait(5)
+            assert not future.done()
+        finally:
+            writer.commit()
+        assert not future.result(timeout=5)
+    assert rows(stored) == (before[0], {**before[1], "status": status})
+    assert db.list_sub2_mapping_audit(SOURCE) == audit
+    assert db.version() == version
+
+
 def test_two_independent_stores_commit_one_repair_for_the_same_snapshot(stored):
     db, _, _ = stored
     expected = snapshot(stored)
@@ -252,17 +288,39 @@ def test_existing_database_adds_audit_table_without_changing_account_data(stored
 
 @pytest.mark.parametrize("old_id,new_id", [
     ("", NEW_ID), ("abc", NEW_ID), (" 101", NEW_ID), ("101.0", NEW_ID),
+    ("0", NEW_ID), ("00", NEW_ID), ("01", NEW_ID), ("0101", NEW_ID),
+    ("+101", NEW_ID), ("101\n", NEW_ID), ("１０１", NEW_ID),
     (OLD_ID, ""), (OLD_ID, "abc"), (OLD_ID, "202 "), (OLD_ID, "202.0"),
     (OLD_ID, "-202"), (OLD_ID, "２０２"), (OLD_ID, 202), (OLD_ID, None),
+    (OLD_ID, "0"), (OLD_ID, "00"), (OLD_ID, "01"), (OLD_ID, "0202"),
+    (OLD_ID, "+202"), (OLD_ID, "202\n"),
     (OLD_ID, OLD_ID), (OLD_ID, "0101"),
 ])
 def test_invalid_or_unchanged_remote_ids_are_refused(stored, old_id, new_id):
-    db, _, _ = stored
+    db, aid, cid = stored
+    db.update_fields(aid, sub2_account_id=old_id)
     db.upsert_seat_credential(EMAIL, WORKSPACE, sub2_account_id=old_id)
+    if isinstance(new_id, str) and new_id:
+        db.save_sub2_heal_record(SOURCE, new_id, email=EMAIL, workspace_id=WORKSPACE, cred_id=cid)
     before = rows(stored)
     assert repair(stored, remote_id=new_id) == 0
     assert rows(stored) == before
     assert db.list_sub2_mapping_audit(SOURCE) == []
+
+
+@pytest.mark.parametrize("old_id,new_id", [("1", "9"), ("9", "10"), ("10", "1")])
+def test_positive_decimal_remote_ids_without_leading_zero_can_be_repaired(stored, old_id, new_id):
+    db, aid, cid = stored
+    db.update_fields(aid, sub2_account_id=old_id)
+    db.upsert_seat_credential(EMAIL, WORKSPACE, sub2_account_id=old_id)
+    db.save_sub2_heal_record(SOURCE, new_id, email=EMAIL, workspace_id=WORKSPACE, cred_id=cid)
+    audit_id = repair(stored, remote_id=new_id)
+    assert audit_id > 0
+    assert rows(stored)[0]["sub2_account_id"] == new_id
+    assert rows(stored)[1]["sub2_account_id"] == new_id
+    assert db.rollback_sub2_mapping(audit_id, SOURCE)
+    assert rows(stored)[0]["sub2_account_id"] == old_id
+    assert rows(stored)[1]["sub2_account_id"] == old_id
 
 
 @pytest.mark.parametrize("scope", ["source", "remote_id", "email", "workspace_id", "missing"])
@@ -325,7 +383,7 @@ def test_any_other_seat_owning_new_id_blocks_repair(stored, status):
 
 @pytest.mark.parametrize("change", [
     "delete_account", "delete_seat", "account_tombstone", "seat_tombstone",
-    "kicked", "pending_oauth", "running", "third_mapping", "already_new",
+    "kicked", "pending_oauth", "running", "queued", "retry_wait", "third_mapping", "already_new",
 ])
 def test_repair_refuses_deleted_inactive_running_or_conflicting_rows(stored, change):
     db, aid, cid = stored
@@ -340,8 +398,8 @@ def test_repair_refuses_deleted_inactive_running_or_conflicting_rows(stored, cha
                          (EMAIL, "" if change == "account_tombstone" else cid, "deleted"))
     elif change in ("kicked", "pending_oauth"):
         db.upsert_seat_credential(EMAIL, WORKSPACE, seat_status=change)
-    elif change == "running":
-        db.update_fields(aid, status="running")
+    elif change in ("running", "queued", "retry_wait"):
+        db.update_fields(aid, status=change)
     else:
         db.update_fields(aid, sub2_account_id="303" if change == "third_mapping" else NEW_ID)
         expected = snapshot(stored)
@@ -428,7 +486,7 @@ def test_audits_and_rollback_are_exactly_source_scoped_and_run_filterable(stored
 
 @pytest.mark.parametrize("change", [
     "delete_account", "delete_seat", "account_tombstone", "seat_tombstone", "kicked",
-    "pending_oauth", "running", "seat_email", "seat_workspace", "account_email",
+    "pending_oauth", "running", "queued", "retry_wait", "seat_email", "seat_workspace", "account_email",
     "account_workspace", "seat_mapping", "account_mapping", "old_id_reassigned",
 ])
 def test_rollback_refuses_changed_or_deleted_targets_without_marking_audit(stored, change):
@@ -445,8 +503,8 @@ def test_rollback_refuses_changed_or_deleted_targets_without_marking_audit(store
                          (EMAIL, "" if change == "account_tombstone" else cid, "deleted"))
     elif change in ("kicked", "pending_oauth"):
         db.upsert_seat_credential(EMAIL, WORKSPACE, seat_status=change)
-    elif change == "running":
-        db.update_fields(aid, status="running")
+    elif change in ("running", "queued", "retry_wait"):
+        db.update_fields(aid, status=change)
     elif change == "seat_email":
         with db._conn() as conn:
             conn.execute("UPDATE seat_credentials SET email='other@example.test' WHERE id=?", (cid,))
