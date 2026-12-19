@@ -49,6 +49,7 @@ def main() -> None:
     app = create_app(settings, db=store, scheduler=runner, proxy_chain=chain, auto_manager=auto_mgr, matrix_engine=matrix)
 
     def _shutdown(*_args: object) -> None:
+        app.extensions["sub2_healer"].close()
         try:
             matrix.stop()
         except Exception:

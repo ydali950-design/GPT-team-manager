@@ -1,0 +1,383 @@
+"""Conservative Sub2API credential repair; never changes membership or remote ownership.
+
+Pool diagnosis and in-place repair workflow adapted from maile456/sub2api-pool-healer
+(MIT, c41ae0aba5ef646f92170f1a22e664c45a0c40b9). See THIRD_PARTY_NOTICES.md.
+"""
+from __future__ import annotations
+
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from dataclasses import replace
+
+from teamctl.vendor.oauth_protocol import CodexOAuthResult, ProtocolError
+
+from .db import utc_now
+from .sub2_bridge import Sub2ApiClient, classify_sub2_account, safe_sub2_error
+
+
+REPAIR_STATES = {"needs_relogin", "pending_apply", "pending_verification"}
+_BLOCK_MESSAGES = {
+    "multi_workspace": "同邮箱关联多个工作空间，按设置跳过自愈",
+    "missing_local": "未找到本地有效席位与账号，未自动导入",
+    "locally_deleted": "账号或席位已删除/踢出，禁止恢复",
+    "identity_mismatch": "远端账号与本地邮箱、空间或映射不一致",
+    "ambiguous": "远端同一身份存在重复记录且未明确绑定，需人工核对",
+    "missing_material": "缺少刷新凭证及账密2FA，需补充材料",
+    "remote_deleted": "远端账号已删除，不自动重建",
+}
+
+
+class Sub2Healer:
+    def __init__(self, settings, db, scheduler, matrix, auto_manager, *, client_factory=None,
+                 token_refresher=None, oauth_fetcher=None, clock=time.time):
+        self.settings, self.db, self.scheduler = settings, db, scheduler
+        self.matrix, self.auto_manager = matrix, auto_manager
+        self._client_factory = client_factory or Sub2ApiClient
+        self._token_refresher = token_refresher or matrix._token_refresher
+        self._oauth_fetcher = oauth_fetcher or matrix._oauth_fetcher
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._job_lock = threading.Lock()
+        self.mutation_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._shutdown = threading.Event()
+        self._wake = threading.Event()
+        self._thread = None
+        self._patrol_thread = None
+        self._state = dict(active=False, phase="idle", total=0, processed=0, succeeded=0,
+                           failed=0, skipped=0, last_error="", last_run_at="")
+
+    def _config(self):
+        return self.scheduler.sub2_config()
+
+    def _source(self):
+        return self._config().api_base.strip().rstrip("/")
+
+    def status(self):
+        with self._lock:
+            return {**self._state,
+                    "enabled": self.settings.get_bool("SUB2_AUTO_PATROL", False),
+                    "interval_seconds": self.settings.get_int("SUB2_PATROL_INTERVAL", 300, minimum=60, maximum=3600),
+                    "concurrency": self.settings.get_int("SUB2_HEAL_CONCURRENCY", 3, minimum=1, maximum=8)}
+
+    def _set(self, **fields):
+        with self._lock:
+            self._state.update(fields)
+        self.db.notify_change()
+
+    def snapshot(self):
+        records = self.db.list_sub2_heal_records(self._source()) if self._source() else []
+        now = self._clock()
+        rows = [{k: v for k, v in row.items() if k != "source"} for row in records]
+        for row in rows:
+            row["can_heal"] = row["state"] in REPAIR_STATES and row["next_attempt_at"] <= now
+            row["schedulable"] = bool(row["schedulable"])
+        return {"ok": True, "healer": self.status(), "records": rows,
+                "counts": dict(Counter(row["state"] for row in rows))}
+
+    def configure(self, *, enabled, interval_seconds, concurrency):
+        if type(enabled) is not bool or type(interval_seconds) is not int or not 60 <= interval_seconds <= 3600:
+            raise ValueError("巡检开关须为布尔值，间隔须为60–3600秒整数")
+        if type(concurrency) is not int or not 1 <= concurrency <= 8:
+            raise ValueError("自愈并发须为1–8整数")
+        self.settings.update_env({"SUB2_AUTO_PATROL": "1" if enabled else "0",
+                                  "SUB2_PATROL_INTERVAL": str(interval_seconds),
+                                  "SUB2_HEAL_CONCURRENCY": str(concurrency)})
+        self._wake.set()
+        self.db.notify_change()
+        return self.status()
+
+    def start_loop(self):
+        if self._patrol_thread and self._patrol_thread.is_alive():
+            return
+        self._shutdown.clear()
+        self._patrol_thread = threading.Thread(target=self._loop, daemon=True, name="Sub2HealPatrol")
+        self._patrol_thread.start()
+
+    def _loop(self):
+        while not self._shutdown.is_set():
+            self._wake.clear()
+            if self.status()["enabled"] and not self.status()["active"]:
+                try:
+                    self.start("patrol")
+                except (ValueError, RuntimeError):
+                    pass
+            self._wake.wait(self.status()["interval_seconds"])
+
+    def close(self):
+        self._shutdown.set()
+        self._stop_event.set()
+        self._wake.set()
+
+    def stop(self):
+        self._stop_event.set()
+        if self.status()["active"]:
+            self._set(phase="stopping")
+        return self.status()
+
+    def start(self, mode, remote_ids=None, *, background=True):
+        if mode not in {"sync", "heal", "patrol"}:
+            raise ValueError("未知自愈任务")
+        if mode == "heal" and (not isinstance(remote_ids, list) or not remote_ids
+                or any(not isinstance(x, str) or not re.fullmatch(r"[1-9][0-9]*", x) for x in remote_ids)):
+            raise ValueError("请选择有效远端账号，空选择不会执行全量自愈")
+        cfg = self._config()
+        if not cfg.api_base.strip() or not cfg.api_key.strip():
+            raise ValueError("请先配置 Sub2API 地址与密钥")
+        locks = []
+        try:
+            for lock in (self._job_lock, self.mutation_lock, self.matrix._run_lock, self.auto_manager._cycle_lock):
+                if not lock.acquire(blocking=False):
+                    raise RuntimeError("有其他业务任务运行，请稍后再试")
+                locks.append(lock)
+            with self.scheduler._lock:
+                if self.scheduler.batch_state().get("active") or self.matrix.status().get("active"):
+                    raise RuntimeError("有其他业务任务运行，请稍后再试")
+                self._stop_event.clear()
+                self._set(active=True, phase="syncing", total=0, processed=0, succeeded=0,
+                          failed=0, skipped=0, last_error="", last_run_at=utc_now())
+            if background:
+                self._thread = threading.Thread(target=self._run, args=(mode, remote_ids, cfg, locks),
+                                                daemon=True, name="Sub2Healing")
+                self._thread.start()
+            else:
+                self._run(mode, remote_ids, cfg, locks)
+            return self.status()
+        except Exception:
+            for lock in reversed(locks):
+                lock.release()
+            if locks and locks[0] is self._job_lock:
+                self._set(active=False, phase="idle")
+            raise
+
+    def _unchanged(self, cfg):
+        current = self._config()
+        return (current.api_base, current.api_key) == (cfg.api_base, cfg.api_key)
+
+    def _cancelled(self, cfg):
+        return self._stop_event.is_set() or self._shutdown.is_set() or not self._unchanged(cfg)
+
+    @staticmethod
+    def _safe(message, cfg, *objects):
+        secrets = [cfg.api_key]
+        for obj in objects:
+            if not isinstance(obj, dict):
+                obj = vars(obj) if hasattr(obj, "__dict__") else {}
+            secrets.extend(str(obj.get(key) or "") for key in
+                           ("password", "totp_secret", "access_token", "refresh_token", "id_token"))
+            if isinstance(obj.get("credentials"), dict):
+                secrets.extend(str(obj["credentials"].get(key) or "") for key in
+                               ("access_token", "refresh_token", "id_token"))
+        return safe_sub2_error(message, secrets=secrets)
+
+    def _inventory(self, remote):
+        spaces = {}
+        for row in remote:
+            if row["email"] and row["workspace_id"]:
+                spaces.setdefault(row["email"], set()).add(row["workspace_id"])
+        seats = self.db.list_seat_credentials(limit=None, include_secrets=True)
+        for seat in seats:
+            if seat["seat_status"] in {"active", "pending_oauth"}:
+                spaces.setdefault(seat["email"], set()).add(seat["workspace_id"])
+        return seats, {email for email, ids in spaces.items() if len(ids) > 1}
+
+    def _resolve(self, row, seats, multi, remote):
+        email, wid, sid = row["email"], row["workspace_id"], row["remote_id"]
+        if email in multi:
+            return "multi_workspace", None, None
+        if not email or not wid:
+            return "identity_mismatch", None, None
+        if self.db.is_locally_deleted(email, wid):
+            return "locally_deleted", None, None
+        account = self.db.get_account_by_email(email, include_secrets=True, include_logs=False)
+        matches = [seat for seat in seats if seat["email"] == email and seat["workspace_id"] == wid]
+        if not account or len(matches) != 1:
+            return "missing_local", None, account
+        seat = matches[0]
+        if seat["seat_status"] != "active":
+            return "locally_deleted", seat, account
+        if str(seat.get("sub2_account_id") or "") not in ("", sid):
+            return "identity_mismatch", seat, account
+        same = [r for r in remote if r["email"] == email and r["workspace_id"] == wid]
+        if not seat.get("sub2_account_id") and len(same) != 1:
+            return "ambiguous", seat, account
+        if not seat.get("refresh_token") and not (account.get("password") and account.get("totp_secret")):
+            return "missing_material", seat, account
+        return "", seat, account
+
+    def _scan(self, client, cfg):
+        source = cfg.api_base.strip().rstrip("/")
+        raw = client.list_accounts()
+        remote = []
+        for item in raw:
+            if item.get("platform") != "openai" or item.get("type") != "oauth":
+                continue
+            row = classify_sub2_account(item)
+            if not re.fullmatch(r"[1-9][0-9]*", row["remote_id"]):
+                raise ValueError("远端列表含无效账号 ID，本轮未同步")
+            row["error"] = self._safe(row["error"], cfg, item)
+            remote.append(row)
+        if len({row["remote_id"] for row in remote}) != len(remote):
+            raise ValueError("远端分页返回重复 ID，本轮未同步")
+        seats, multi = self._inventory(remote)
+        previous = {r["remote_id"]: r for r in self.db.list_sub2_heal_records(source)}
+        for row in remote:
+            if self._cancelled(cfg):
+                return remote
+            blocked, seat, _ = self._resolve(row, seats, multi, remote)
+            old = previous.get(row["remote_id"], {})
+            state = blocked or row["health"]
+            same = old.get("email") == row["email"] and old.get("workspace_id") == row["workspace_id"]
+            if not blocked and same and old.get("state") in {"pending_apply", "pending_verification"}:
+                state = old["state"]
+            message = _BLOCK_MESSAGES.get(blocked, row["error"])
+            if state in {"pending_apply", "pending_verification"}:
+                message = old.get("message", "")
+            self.db.save_sub2_heal_record(source, row["remote_id"], email=row["email"], workspace_id=row["workspace_id"],
+                cred_id=seat["id"] if seat else "", state=state, message=message, schedulable=int(row["schedulable"]),
+                next_attempt_at=old.get("next_attempt_at", 0) if same else 0,
+                last_healed_at=old.get("last_healed_at", "") if same else "")
+        seen = {r["remote_id"] for r in remote}
+        for sid in previous.keys() - seen:
+            self.db.save_sub2_heal_record(source, sid, state="remote_deleted", message=_BLOCK_MESSAGES["remote_deleted"])
+        return remote
+
+    def _run(self, mode, remote_ids, cfg, locks):
+        try:
+            client = self._client_factory(cfg)
+            client.cancel_event = self._stop_event
+            remote = self._scan(client, cfg)
+            if mode == "sync" or self._cancelled(cfg):
+                return
+            records = {r["remote_id"]: r for r in self.db.list_sub2_heal_records(cfg.api_base.strip().rstrip("/"))}
+            selected = (list(dict.fromkeys(remote_ids)) if mode == "heal" else
+                        [sid for sid, row in records.items() if row["state"] in REPAIR_STATES
+                         and row["next_attempt_at"] <= self._clock()])
+            self._set(total=len(selected), phase="healing")
+            with ThreadPoolExecutor(max_workers=self.status()["concurrency"]) as pool:
+                results = pool.map(lambda sid: self._process(sid, records.get(sid), cfg, remote), selected)
+                for result in results:
+                    with self._lock:
+                        self._state["processed"] += 1
+                        self._state[result] += 1
+                    self.db.notify_change()
+        except Exception as exc:
+            self._set(last_error=self._safe(exc, cfg))
+        finally:
+            self._set(active=False, phase="stopped" if self._cancelled(cfg) else "idle")
+            for lock in reversed(locks):
+                lock.release()
+
+    def _process(self, sid, record, cfg, remote):
+        source = cfg.api_base.strip().rstrip("/")
+        if not record or record["state"] not in REPAIR_STATES or record["next_attempt_at"] > self._clock() or self._cancelled(cfg):
+            return "skipped"
+        account = self.db.get_account_by_email(record["email"], include_secrets=True, include_logs=False)
+        if not account:
+            self.db.save_sub2_heal_record(source, sid, state="missing_local", message=_BLOCK_MESSAGES["missing_local"])
+            return "skipped"
+        with self.db.try_lock_account(account["id"]) as acquired:
+            if not acquired or account.get("status") in {"queued", "running", "retry_wait"}:
+                return "skipped"
+            return self._repair(sid, record, account, cfg, remote)
+
+    def _repair(self, sid, record, account, cfg, remote):
+        source = cfg.api_base.strip().rstrip("/")
+        phase = record["state"]
+        seat, oauth = None, None
+        client = self._client_factory(cfg)
+        client.cancel_event = self._stop_event
+        try:
+            detail = client.get_account(sid)
+            row = classify_sub2_account(detail)
+            if row["email"] != record["email"] or row["workspace_id"] != record["workspace_id"]:
+                raise ProtocolError("远端身份已改变，未写入", code="identity_mismatch")
+            current_remote = [r for r in remote if r["remote_id"] != sid] + [row]
+            seats, multi = self._inventory(current_remote)
+            blocked, seat, account = self._resolve(row, seats, multi, current_remote)
+            if blocked:
+                self.db.save_sub2_heal_record(source, sid, state=blocked, message=_BLOCK_MESSAGES[blocked])
+                return "skipped"
+            if row["health"] in {"rate_limited", "deactivated"}:
+                self.db.save_sub2_heal_record(source, sid, state=row["health"],
+                                             message=self._safe(row["error"], cfg, detail, account, seat))
+                return "skipped"
+            if phase == "needs_relogin" and row["health"] != "needs_relogin":
+                self.db.save_sub2_heal_record(source, sid, state=row["health"], message="远端状态已变化，已跳过重登")
+                return "skipped"
+            if self._cancelled(cfg):
+                return "skipped"
+            if phase == "needs_relogin":
+                proxy = self.scheduler._pick_proxy()
+                if seat.get("refresh_token"):
+                    try:
+                        oauth = self._token_refresher(refresh_token=seat["refresh_token"], fallback_email=account["email"],
+                                                      proxy=proxy, cancel_event=self._stop_event)
+                    except ProtocolError as exc:
+                        if exc.status != 401 and exc.code not in {"invalid_grant", "invalid_token", "token_expired", "token_revoked"}:
+                            raise
+                if oauth is None:
+                    if not account.get("password") or not account.get("totp_secret"):
+                        raise ProtocolError("刷新凭证失效且缺少账密2FA", code="missing_material")
+                    oauth = self._oauth_fetcher(email=account["email"], password=account["password"],
+                        totp_secret=account["totp_secret"], target_workspace_id=record["workspace_id"],
+                        proxy=proxy, cancel_event=self._stop_event)
+                if (str(oauth.email).strip().casefold() != record["email"] or oauth.account_id != record["workspace_id"]
+                        or not oauth.access_token or not oauth.refresh_token):
+                    raise ProtocolError("新凭证身份不匹配或内容不完整，未写入", code="identity_mismatch")
+                if not self.db.save_sub2_heal_credentials(source, sid, seat["id"], oauth):
+                    raise ProtocolError("本地账号或席位已改变，停止回写", code="locally_deleted")
+                phase = "pending_apply"
+                seat = self.db.get_seat_credential(seat["id"], include_secrets=True)
+            if self._cancelled(cfg):
+                return "skipped"
+            if phase == "pending_apply":
+                # Revalidate identity immediately before the only remote credential mutation.
+                detail = client.get_account(sid)
+                confirmed = classify_sub2_account(detail)
+                if confirmed["email"] != record["email"] or confirmed["workspace_id"] != record["workspace_id"]:
+                    raise ProtocolError("回写前远端身份已改变", code="identity_mismatch")
+                if self.db.is_locally_deleted(record["email"], record["workspace_id"]):
+                    raise ProtocolError("本地记录已删除", code="locally_deleted")
+                oauth = CodexOAuthResult(email=seat["email"], account_id=seat["workspace_id"],
+                    access_token=seat["access_token"], refresh_token=seat["refresh_token"], id_token=seat["id_token"],
+                    plan_type=seat["plan_type"], expires_at=seat["expires_at"], last_refresh=seat["last_refresh"])
+                client.apply_oauth_credentials(sid, oauth, sync_groups=False)
+                if not self.db.mark_sub2_heal_applied(source, sid, seat["id"]):
+                    raise ProtocolError("回写后本地账号已删除，未恢复本地数据", code="locally_deleted")
+                phase = "pending_verification"
+            if self._cancelled(cfg):
+                return "skipped"
+            try:
+                result = client.test_account(sid)
+            except Exception as exc:
+                self.db.save_sub2_heal_record(source, sid, state="pending_verification", next_attempt_at=self._clock() + 900,
+                    message="凭证已更新，验活未完成：" + self._safe(exc, cfg, account, seat, oauth))
+                return "failed"
+            if result["ok"] is True:
+                self.db.save_sub2_heal_record(source, sid, state="healthy", next_attempt_at=0, last_healed_at=utc_now(),
+                    message="凭证已更新，验证通过" + ("（保持停用）" if not row["schedulable"] else ""))
+                return "succeeded"
+            # Verification failures never immediately replay credential work.
+            state = "pending_verification"
+            if result.get("health") in {"needs_relogin", "rate_limited", "deactivated"}:
+                state = result["health"]
+            self.db.save_sub2_heal_record(source, sid, state=state, next_attempt_at=self._clock() + 900,
+                message=self._safe(result.get("message", "等待验证"), cfg, account, seat, oauth))
+            return "failed"
+        except Exception as exc:
+            code = getattr(exc, "code", "")
+            if code == "sub2_account_not_found":
+                state = "remote_deleted"
+            elif code in {"identity_mismatch", "locally_deleted", "missing_material"}:
+                state = code
+            elif code in {"phone_required", "email_otp_required", "account_deactivated", "invalid_password"}:
+                state = "error"
+            else:
+                state = phase
+            self.db.save_sub2_heal_record(source, sid, state=state, next_attempt_at=self._clock() + 900,
+                message=self._safe(exc, cfg, account, seat, oauth))
+            return "skipped" if self._cancelled(cfg) else "failed"

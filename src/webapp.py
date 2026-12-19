@@ -25,6 +25,7 @@ except Exception:
 
 from flask import (
     Flask,
+    g,
     Response,
     jsonify,
     redirect,
@@ -60,6 +61,7 @@ from .reconciler import SeatReconciler
 from .scheduler import TeamBatchScheduler
 from .sms_bridge import SmsReceiverClient
 from .sub2_bridge import Sub2ApiClient, build_codex_auth_bundle, build_sub2api_export_payload, parse_group_ids, safe_sub2_error
+from .sub2_healer import Sub2Healer
 from teamctl.vendor.oauth_protocol import CodexOAuthResult
 from .team_bridge import (
     build_workspaces_summary,
@@ -173,6 +175,9 @@ def create_app(
         reconciler=reconciler,
         start_thread=start_auto_manager,
     )
+    healer = Sub2Healer(settings, store, runner, matrix, auto_mgr)
+    runner.maintenance_active = lambda: healer.status()["active"]
+    app.extensions["sub2_healer"] = healer
 
     @app.after_request
     def _security_headers(resp):
@@ -262,6 +267,19 @@ def create_app(
             return jsonify({"ok": False, "error": "Unauthorized"}), 401
         return redirect(url_for("login_page"))
 
+    @app.before_request
+    def _guard_healing_mutations():
+        if (request.path.startswith("/api/") and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+                and not request.path.startswith("/api/sub2/healer")):
+            if not healer.mutation_lock.acquire(blocking=False):
+                return jsonify({"ok": False, "busy": True, "error": "Sub2 自愈任务运行中，请等待或停止后操作"}), 409
+            g.healer_mutation_lock = True
+
+    @app.teardown_request
+    def _release_healing_mutations(_error):
+        if g.pop("healer_mutation_lock", False):
+            healer.mutation_lock.release()
+
     def _mothers_payload() -> list[dict[str, Any]]:
         snaps = {s["profile"]: s for s in store.list_mother_snapshots()}
         ws_meta = store.list_workspaces_meta()
@@ -331,6 +349,7 @@ def create_app(
             "stats": store.stats(),
             "batch": runner.batch_state(),
             "auto_manage": auto_mgr.status(),
+            "sub2_healer": healer.status(),
             "mothers": mothers,
             "workspaces": workspaces,
             "workspace_stats": ws_stats,
@@ -1466,6 +1485,39 @@ def create_app(
             return jsonify({"ok": False, "error": str(exc), "groups": []}), 400
 
     # ==================== MATRIX ENGINE (MAXIMIZE CODEX CREDENTIALS) ====================
+
+    @app.route("/api/sub2/healer", methods=["GET"])
+    def api_sub2_healer():
+        return jsonify(healer.snapshot())
+
+    @app.route("/api/sub2/healer/run", methods=["POST"])
+    def api_sub2_healer_run():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or body.get("mode") not in {"sync", "heal"}:
+            return jsonify({"ok": False, "error": "mode 必须为 sync 或 heal"}), 400
+        try:
+            state = healer.start(body["mode"], body.get("remote_ids"))
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "busy": True, "error": str(exc)}), 409
+        return jsonify({"ok": True, "started": True, "healer": state})
+
+    @app.route("/api/sub2/healer/stop", methods=["POST"])
+    def api_sub2_healer_stop():
+        return jsonify({"ok": True, "healer": healer.stop()})
+
+    @app.route("/api/sub2/healer/config", methods=["POST"])
+    def api_sub2_healer_config():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"ok": False, "error": "配置必须是对象"}), 400
+        try:
+            state = healer.configure(enabled=body.get("enabled"), interval_seconds=body.get("interval_seconds"),
+                                     concurrency=body.get("concurrency"))
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "healer": state})
     @app.route("/api/matrix/credentials", methods=["GET"])
     def api_matrix_credentials():
         ws = str(request.args.get("workspace") or "").strip()
@@ -1805,4 +1857,6 @@ def create_app(
                             "skipped_accounts": result["skipped_accounts"]})
         return jsonify(push())
 
+    if start_auto_manager:
+        healer.start_loop()
     return app

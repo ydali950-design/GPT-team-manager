@@ -71,6 +71,7 @@ class TeamBatchScheduler:
         self._lock = threading.RLock()
         self._fill_lock = threading.Lock()
         self._active = False
+        self.maintenance_active: Callable[[], bool] = lambda: False
         self._stop_event = threading.Event()
         self._pending_items: list[dict[str, Any]] = []
         self._queued_ids: set[str] = set()
@@ -1028,6 +1029,8 @@ class TeamBatchScheduler:
 
         with self._lock:
             added = 0
+            if self.maintenance_active():
+                raise ValueError("Sub2 自愈任务运行中，请等待完成")
             for aid in account_ids:
                 s = str(aid or "").strip()
                 if not s or s in self._queued_ids:
