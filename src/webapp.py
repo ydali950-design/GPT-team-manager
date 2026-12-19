@@ -1532,6 +1532,24 @@ def create_app(
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, "healer": state})
+
+    @app.route("/api/sub2/healer/repair-mappings", methods=["POST"])
+    def api_sub2_healer_repair_mappings():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"remote_ids"}:
+            return jsonify({"ok": False, "error": "请提供 remote_ids 远端账号 ID 数组"}), 400
+        try:
+            state = healer.start("repair_mappings", body["remote_ids"])
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "busy": True, "error": str(exc)}), 409
+        return jsonify({"ok": True, "started": True, "healer": state})
+
+    @app.route("/api/sub2/healer/mapping-audit", methods=["GET"])
+    def api_sub2_healer_mapping_audit():
+        return jsonify({"ok": True, "records": store.list_sub2_mapping_audit(healer._source(), request.args.get("run_id", ""))})
+
     @app.route("/api/matrix/credentials", methods=["GET"])
     def api_matrix_credentials():
         ws = str(request.args.get("workspace") or "").strip()

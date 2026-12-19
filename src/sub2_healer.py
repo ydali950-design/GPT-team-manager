@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import re
 import json
+import sqlite3
 import threading
 import time
+import uuid
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 
@@ -16,6 +19,7 @@ from teamctl.vendor.oauth_protocol import CodexOAuthResult, ProtocolError
 
 from .db import utc_now
 from .sub2_bridge import Sub2ApiClient, classify_sub2_account, safe_sub2_error
+from .team_bridge import read_workspace_members_for_mapping
 
 
 REPAIR_STATES = {"needs_relogin", "pending_apply", "pending_verification"}
@@ -27,17 +31,19 @@ _BLOCK_MESSAGES = {
     "ambiguous": "远端同一身份存在重复记录且未明确绑定，需人工核对",
     "missing_material": "缺少刷新凭证及账密2FA，需补充材料",
     "remote_deleted": "远端账号已删除，不自动重建",
+    "duplicate_remote": "远端同邮箱同空间存在重复记录，保留原绑定，跳过此记录",
 }
 
 
 class Sub2Healer:
     def __init__(self, settings, db, scheduler, matrix, auto_manager, *, client_factory=None,
-                 token_refresher=None, oauth_fetcher=None, clock=time.time):
+                 token_refresher=None, oauth_fetcher=None, membership_reader=None, clock=time.time):
         self.settings, self.db, self.scheduler = settings, db, scheduler
         self.matrix, self.auto_manager = matrix, auto_manager
         self._client_factory = client_factory or Sub2ApiClient
         self._token_refresher = token_refresher or matrix._token_refresher
         self._oauth_fetcher = oauth_fetcher or matrix._oauth_fetcher
+        self._membership_reader = membership_reader or read_workspace_members_for_mapping
         self._clock = clock
         self._lock = threading.RLock()
         self._job_lock = threading.Lock()
@@ -51,7 +57,8 @@ class Sub2Healer:
         self._remote_inventory = None
         self._inventory_config = None
         self._state = dict(active=False, phase="idle", total=0, processed=0, succeeded=0,
-                           failed=0, skipped=0, last_error="", last_run_at="")
+                           failed=0, skipped=0, last_error="", last_run_at="",
+                           mapping_run_id="", mapping_results=[])
 
     def _config(self):
         return self.scheduler.sub2_config()
@@ -107,10 +114,18 @@ class Sub2Healer:
                 missing = self._missing_rows(remote)
             except ValueError as exc:
                 missing_error = str(exc)
+        seats, multi = self._inventory(remote) if remote is not None else ([], set())
+        current = {r["remote_id"]: r for r in remote or []}
+        for row in rows:
+            reason, seat, _ = self._mapping_target(current[row["remote_id"]], remote, seats, multi) if row["remote_id"] in current else ("请先同步诊断", None, None)
+            row["can_repair_mapping"] = not reason
+            row["mapping_message"] = reason or "旧 ID 已不在远端列表；提交后核验当前空间成员，再修复映射"
+            row["bound_remote_id"] = str(seat.get("sub2_account_id") or "") if seat else ""
         return {"ok": True, "healer": self.status(), "records": rows,
                 "counts": dict(Counter(row["state"] for row in rows)),
                 "missing_records": missing, "missing_ready": remote is not None and not missing_error,
-                "missing_error": missing_error or ("请先同步诊断，确认远端完整列表" if remote is None else "")}
+                "missing_error": missing_error or ("请先同步诊断，确认远端完整列表" if remote is None else ""),
+                "mapping_ready": remote is not None}
 
     def configure(self, *, enabled, interval_seconds, concurrency):
         if type(enabled) is not bool or type(interval_seconds) is not int or not 60 <= interval_seconds <= 3600:
@@ -160,11 +175,13 @@ class Sub2Healer:
         return self.status()
 
     def start(self, mode, remote_ids=None, *, credential_ids=None, background=True):
-        if not isinstance(mode, str) or mode not in {"sync", "heal", "patrol", "push_missing"}:
+        if not isinstance(mode, str) or mode not in {"sync", "heal", "patrol", "push_missing", "repair_mappings"}:
             raise ValueError("未知自愈任务")
-        if mode == "heal" and (not isinstance(remote_ids, list) or not remote_ids
+        if mode in {"heal", "repair_mappings"} and (not isinstance(remote_ids, list) or not remote_ids
                 or any(not isinstance(x, str) or not re.fullmatch(r"[1-9][0-9]*", x) for x in remote_ids)):
-            raise ValueError("请选择有效远端账号，空选择不会执行全量自愈")
+            raise ValueError("请选择有效远端账号，空选择不会执行全量操作")
+        if mode == "repair_mappings" and credential_ids is not None:
+            raise ValueError("映射修复只接受远端账号 ID")
         if mode == "push_missing":
             if (not isinstance(credential_ids, list) or not credential_ids or remote_ids is not None
                     or any(not isinstance(x, str) or not x or x != x.strip() for x in credential_ids)):
@@ -188,7 +205,8 @@ class Sub2Healer:
                     raise RuntimeError("有其他业务任务运行，请稍后再试")
                 self._stop_event.clear()
                 self._set(active=True, phase="syncing", total=0, processed=0, succeeded=0,
-                          failed=0, skipped=0, last_error="", last_run_at=utc_now())
+                          failed=0, skipped=0, last_error="", last_run_at=utc_now(),
+                          mapping_run_id="", mapping_results=[])
             if background:
                 self._thread = threading.Thread(target=self._run, args=(mode, remote_ids, cfg, locks),
                                                 daemon=True, name="Sub2Healing")
@@ -308,6 +326,9 @@ class Sub2Healer:
         if seat["seat_status"] != "active":
             return "locally_deleted", seat, account
         if str(seat.get("sub2_account_id") or "") not in ("", sid):
+            if any(r["remote_id"] == str(seat["sub2_account_id"]) and r["email"] == email
+                   and r["workspace_id"] == wid for r in remote):
+                return "duplicate_remote", seat, account
             return "identity_mismatch", seat, account
         same = [r for r in remote if r["email"] == email and r["workspace_id"] == wid]
         if not seat.get("sub2_account_id") and len(same) != 1:
@@ -315,6 +336,128 @@ class Sub2Healer:
         if not seat.get("refresh_token") and not (account.get("password") and account.get("totp_secret")):
             return "missing_material", seat, account
         return "", seat, account
+
+    def _mapping_target(self, row, remote, seats, multi):
+        """Eligibility is only a preview; execution rereads remote and local identities."""
+        blocked, seat, account = self._resolve(row, seats, multi, remote)
+        if blocked != "identity_mismatch" or not seat or not account:
+            return _BLOCK_MESSAGES.get(blocked, "映射无需修复"), seat, account
+        old_id = str(seat.get("sub2_account_id") or "")
+        if not re.fullmatch(r"[1-9][0-9]*", old_id):
+            return "旧绑定 ID 无效，需人工核对", seat, account
+        if any(r["remote_id"] == old_id for r in remote):
+            return "旧绑定 ID 仍存在，需人工核对", seat, account
+        same = [r for r in remote if r["email"] == row["email"] and r["workspace_id"] == row["workspace_id"]]
+        if len(same) != 1:
+            return _BLOCK_MESSAGES["ambiguous"], seat, account
+        if account.get("status") in {"queued", "running", "retry_wait"}:
+            return "本地账号有任务运行，请稍后重试", seat, account
+        if (account.get("team_account_id") == seat["workspace_id"]
+                and str(account.get("sub2_account_id") or "") not in ("", old_id)):
+            return "本地账号主映射与席位映射不同，需人工核对", seat, account
+        return "", seat, account
+
+    def _backup_mapping_run(self, run_id):
+        folder = self.settings.log_dir / "sub2-mapping-repair" / run_id
+        folder.mkdir(parents=True, mode=0o700, exist_ok=False)
+        target = folder / "before.sqlite3"
+        target.touch(mode=0o600, exist_ok=False)
+        with closing(sqlite3.connect(self.db.db_path)) as source, closing(sqlite3.connect(target)) as backup:
+            source.backup(backup)
+            if backup.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ValueError("映射修复备份校验失败，未修改映射")
+        return folder
+
+    def _mapping_detail(self, client, sid, seat):
+        detail = client.get_account(sid)
+        row = self._classify(detail)
+        credentials = detail.get("credentials")
+        workspace_ids = [credentials[key] for key in ("chatgpt_account_id", "account_id")
+                         if isinstance(credentials, dict) and key in credentials]
+        if (detail.get("platform") != "openai" or detail.get("type") != "oauth"
+                or row["remote_id"] != sid or row["email"] != seat["email"] or not workspace_ids
+                or any(type(wid) is not str or wid != seat["workspace_id"] for wid in workspace_ids)):
+            raise ProtocolError("远端详情的邮箱或空间不一致，未修复映射", code="identity_mismatch")
+        try:
+            client.get_account(str(seat["sub2_account_id"]))
+        except ProtocolError as exc:
+            if exc.code == "sub2_account_not_found":
+                return
+            raise
+        raise ProtocolError("旧绑定 ID 仍存在，未修复映射", code="identity_mismatch")
+
+    def _repair_mapping_one(self, client, cfg, sid, run_id):
+        outcome = {"remote_id": sid, "outcome": "skipped", "message": "账号状态已变化，未修复映射"}
+        seat, account = None, None
+        try:
+            remote = self._read_remote(client, cfg)
+            row = next((r for r in remote if r["remote_id"] == sid), None)
+            if row is None or self._cancelled(cfg):
+                return outcome
+            seats, multi = self._inventory(remote)
+            reason, seat, account = self._mapping_target(row, remote, seats, multi)
+            if reason:
+                outcome["message"] = reason
+                return outcome
+            outcome.update(email=seat["email"], workspace_id=seat["workspace_id"], old_remote_id=seat["sub2_account_id"])
+            with self.db.try_lock_account(account["id"]) as acquired:
+                if not acquired or self._cancelled(cfg):
+                    return outcome
+                self._mapping_detail(client, sid, seat)
+                membership = self._membership_reader(self.settings, self.db, seat["workspace_id"], cancel_event=self._stop_event)
+                members = membership.get("members") if isinstance(membership, dict) else None
+                matches = [m for m in members if isinstance(m, dict) and m.get("email") == seat["email"]] if isinstance(members, list) else []
+                if (not isinstance(membership, dict) or membership.get("workspace_id") != seat["workspace_id"]
+                        or len(matches) != 1 or matches[0].get("status") != "active"):
+                    outcome["message"] = "未确认该账号是对应空间的当前有效成员，未修复映射"
+                    return outcome
+                # Membership reads may take time. Recheck both inventories and the exact old binding.
+                remote = self._fresh_identity(client, cfg, sid, row)
+                seats, multi = self._inventory(remote)
+                reason, current_seat, current_account = self._mapping_target(row, remote, seats, multi)
+                if (reason or not current_seat or not current_account
+                        or any(current_seat[k] != seat[k] for k in ("id", "email", "workspace_id", "sub2_account_id"))
+                        or any(current_account[k] != account[k] for k in ("id", "email", "team_account_id", "sub2_account_id"))):
+                    outcome["message"] = reason or "校验期间本地绑定已变化，未覆盖新数据"
+                    return outcome
+                self._mapping_detail(client, sid, seat)
+                if self._cancelled(cfg):
+                    return outcome
+                audit_id = self.db.repair_sub2_mapping(cfg.api_base.strip().rstrip("/"), seat, account, sid, run_id=run_id)
+                if audit_id:
+                    outcome.update(outcome="succeeded", audit_id=audit_id, message="已核验当前空间成员并修复本地映射")
+                return outcome
+        except Exception as exc:
+            self._check_admin_error(exc)
+            # Membership exceptions must not expose profile secrets or upstream response bodies.
+            message = ("当前空间成员核验失败，未修复映射" if getattr(exc, "code", "") == "workspace_membership_unverified"
+                       else self._safe(exc, cfg, seat, account))
+            outcome.update(outcome="skipped" if self._cancelled(cfg) else "failed", message=message)
+            return outcome
+
+    def _repair_mappings(self, client, cfg, remote_ids):
+        run_id = uuid.uuid4().hex
+        folder = self._backup_mapping_run(run_id)
+        selected = list(dict.fromkeys(remote_ids))
+        self._set(phase="repairing_mappings", total=len(selected), mapping_run_id=run_id)
+        results = []
+        try:
+            for sid in selected:
+                if self._cancelled(cfg):
+                    break
+                result = self._repair_mapping_one(client, cfg, sid, run_id)
+                results.append(result)
+                with self._lock:
+                    self._state["processed"] += 1
+                    self._state[result["outcome"]] += 1
+                    self._state["mapping_results"] = list(results)
+                self.db.notify_change()
+        finally:
+            report = folder / "results.json"
+            report.touch(mode=0o600, exist_ok=False)
+            report.write_text(json.dumps({"run_id": run_id, "results": results}, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not self._cancelled(cfg):
+            self._scan(client, cfg)
 
     def _read_remote(self, client, cfg):
         raw = client.list_accounts()
@@ -378,6 +521,9 @@ class Sub2Healer:
             client.cancel_event = self._stop_event
             self._scan(client, cfg)
             if mode == "sync" or self._cancelled(cfg):
+                return
+            if mode == "repair_mappings":
+                self._repair_mappings(client, cfg, remote_ids)
                 return
             if mode == "push_missing":
                 self._set(total=len(remote_ids), phase="pushing")
