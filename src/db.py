@@ -449,6 +449,24 @@ class AccountDB:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY(source, remote_id)
                 );
+                CREATE TABLE IF NOT EXISTS sub2_mapping_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    cred_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    workspace_id TEXT NOT NULL,
+                    account_workspace_id TEXT NOT NULL,
+                    old_remote_id TEXT NOT NULL,
+                    new_remote_id TEXT NOT NULL,
+                    account_old_remote_id TEXT NOT NULL,
+                    account_changed INTEGER NOT NULL CHECK(account_changed IN (0, 1)),
+                    created_at TEXT NOT NULL,
+                    rolled_back_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_sub2_mapping_audit_source_run
+                    ON sub2_mapping_audit(source, run_id, id);
                 """
             )
             cols = {r[1] for r in conn.execute("PRAGMA table_info(child_accounts)").fetchall()}
@@ -500,6 +518,136 @@ class AccountDB:
                 (source, remote_id, *values.values()),
             )
         self.notify_change()
+
+    def repair_sub2_mapping(
+        self, source: str, expected_seat: dict, expected_account: dict, remote_id: str, *, run_id: str
+    ) -> int:
+        """Atomically repair an expected mapping and audit it; return 0 on refusal.
+
+        The caller verifies remote membership/uniqueness, old-ID absence and job/config locks.
+        This method performs only local checks and never changes credentials or healing state.
+        """
+        seat_keys = ("id", "email", "workspace_id", "sub2_account_id")
+        account_keys = ("id", "email", "team_account_id", "sub2_account_id")
+        if (not isinstance(expected_seat, dict) or not isinstance(expected_account, dict)
+                or any(not isinstance(expected_seat.get(key), str) for key in seat_keys)
+                or any(not isinstance(expected_account.get(key), str) for key in account_keys)
+                or not isinstance(source, str) or not source.strip()
+                or not isinstance(run_id, str) or not run_id.strip()
+                or not isinstance(remote_id, str) or not remote_id.isascii() or not remote_id.isdecimal()):
+            return 0
+        old_id = expected_seat["sub2_account_id"]
+        if (not old_id.isascii() or not old_id.isdecimal()
+                or old_id.lstrip("0") == remote_id.lstrip("0")):
+            return 0
+        with self._write_lock, self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            seat = conn.execute("SELECT * FROM seat_credentials WHERE id=?", (expected_seat["id"],)).fetchone()
+            account = conn.execute("SELECT * FROM child_accounts WHERE id=?", (expected_account["id"],)).fetchone()
+            if (seat is None or account is None
+                    or any(seat[key] != expected_seat[key] for key in seat_keys)
+                    or any(account[key] != expected_account[key] for key in account_keys)
+                    or not seat["email"] or not seat["workspace_id"]
+                    or seat["email"] != account["email"]
+                    or seat["seat_status"] != "active" or account["status"] == "running"
+                    or conn.execute(
+                        "SELECT 1 FROM local_deletions WHERE email=? AND seat_id IN ('',?) LIMIT 1",
+                        (seat["email"], seat["id"]),
+                    ).fetchone() is not None):
+                return 0
+            record = conn.execute(
+                "SELECT email,workspace_id FROM sub2_heal_records WHERE source=? AND remote_id=?",
+                (source, remote_id),
+            ).fetchone()
+            if (record is None or record["email"] != seat["email"]
+                    or record["workspace_id"] != seat["workspace_id"]):
+                return 0
+            try:
+                workspaces = json.loads(account["discovered_workspaces"])
+            except (TypeError, ValueError):
+                return 0
+            if (not isinstance(workspaces, list)
+                    or any(not isinstance(wid, str) or wid != seat["workspace_id"] for wid in workspaces)
+                    or conn.execute(
+                        "SELECT 1 FROM seat_credentials WHERE email=? AND workspace_id!=? "
+                        "AND seat_status IN ('active','pending_oauth') LIMIT 1",
+                        (seat["email"], seat["workspace_id"]),
+                    ).fetchone() is not None
+                    or conn.execute(
+                        "SELECT 1 FROM seat_credentials WHERE sub2_account_id=? AND id!=? LIMIT 1",
+                        (remote_id, seat["id"]),
+                    ).fetchone() is not None):
+                return 0
+            account_changed = account["team_account_id"] == seat["workspace_id"]
+            if account_changed and account["sub2_account_id"] not in ("", old_id):
+                return 0
+            now = utc_now()
+            conn.execute("UPDATE seat_credentials SET sub2_account_id=?,updated_at=? WHERE id=?",
+                         (remote_id, now, seat["id"]))
+            if account_changed:
+                conn.execute("UPDATE child_accounts SET sub2_account_id=?,updated_at=? WHERE id=?",
+                             (remote_id, now, account["id"]))
+            cur = conn.execute(
+                "INSERT INTO sub2_mapping_audit "
+                "(run_id,source,cred_id,account_id,email,workspace_id,account_workspace_id,"
+                "old_remote_id,new_remote_id,account_old_remote_id,account_changed,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (run_id, source, seat["id"], account["id"], seat["email"], seat["workspace_id"],
+                 account["team_account_id"], old_id, remote_id, account["sub2_account_id"],
+                 int(account_changed), now),
+            )
+            audit_id = int(cur.lastrowid)
+        self.notify_change()
+        return audit_id
+
+    def rollback_sub2_mapping(self, audit_id: int, source: str) -> bool:
+        """Undo only audited mapping writes while their identity and post-state still match."""
+        with self._write_lock, self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            audit = conn.execute(
+                "SELECT * FROM sub2_mapping_audit WHERE id=? AND source=?", (audit_id, source)
+            ).fetchone()
+            if audit is None or audit["rolled_back_at"]:
+                return False
+            seat = conn.execute("SELECT * FROM seat_credentials WHERE id=?", (audit["cred_id"],)).fetchone()
+            account = conn.execute("SELECT * FROM child_accounts WHERE id=?", (audit["account_id"],)).fetchone()
+            if (seat is None or account is None
+                    or seat["email"] != audit["email"] or seat["workspace_id"] != audit["workspace_id"]
+                    or account["email"] != audit["email"]
+                    or account["team_account_id"] != audit["account_workspace_id"]
+                    or seat["seat_status"] != "active" or account["status"] == "running"
+                    or conn.execute(
+                        "SELECT 1 FROM local_deletions WHERE email=? AND seat_id IN ('',?) LIMIT 1",
+                        (audit["email"], audit["cred_id"]),
+                    ).fetchone() is not None
+                    or seat["sub2_account_id"] != audit["new_remote_id"]
+                    or (audit["account_changed"] and account["sub2_account_id"] != audit["new_remote_id"])
+                    or conn.execute(
+                        "SELECT 1 FROM seat_credentials WHERE sub2_account_id=? AND id!=? LIMIT 1",
+                        (audit["old_remote_id"], audit["cred_id"]),
+                    ).fetchone() is not None):
+                return False
+            now = utc_now()
+            conn.execute("UPDATE seat_credentials SET sub2_account_id=?,updated_at=? WHERE id=?",
+                         (audit["old_remote_id"], now, audit["cred_id"]))
+            if audit["account_changed"]:
+                conn.execute("UPDATE child_accounts SET sub2_account_id=?,updated_at=? WHERE id=?",
+                             (audit["account_old_remote_id"], now, audit["account_id"]))
+            conn.execute("UPDATE sub2_mapping_audit SET rolled_back_at=? WHERE id=?", (now, audit_id))
+        self.notify_change()
+        return True
+
+    def list_sub2_mapping_audit(self, source: str, run_id: str = "") -> list[dict]:
+        """List durable mapping metadata for one exact source, optionally one exact run."""
+        sql = ("SELECT id,run_id,source,cred_id,account_id,email,workspace_id,account_workspace_id,"
+               "old_remote_id,new_remote_id,account_old_remote_id,account_changed,created_at,rolled_back_at "
+               "FROM sub2_mapping_audit WHERE source=?")
+        params = [source]
+        if run_id:
+            sql += " AND run_id=?"
+            params.append(run_id)
+        rows = self._conn().execute(sql + " ORDER BY id", params).fetchall()
+        return [dict(row) for row in rows]
 
     def save_sub2_heal_credentials(self, source: str, remote_id: str, cred_id: str, oauth: Any) -> bool:
         """Persist a rotated token and its retry phase atomically, never recreate deleted seats."""
