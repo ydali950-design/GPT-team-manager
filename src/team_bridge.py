@@ -7,12 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterator, Mapping
+from urllib.parse import quote
 
 from curl_cffi import requests as cffi_requests
 
 from teamctl import authflow, config as team_config, jwtinfo
-from teamctl.api import TeamAPI
-from teamctl.client import ApiError, Client
+from teamctl.api import EP, TeamAPI, norm_member
+from teamctl.client import ApiError, Client, route_from_template
 from teamctl.proxy_router import ProxyHealthRouter
 from teamctl.vendor.oauth_protocol import CODEX_CLIENT_ID, ProtocolError, refresh_oauth_token
 from teamctl.vendor.totp import normalize_totp_secret
@@ -197,6 +198,175 @@ def list_configured_mothers(settings: Settings) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+def _mapping_membership_unverified() -> ProtocolError:
+    return ProtocolError("无法验证工作空间实时成员", code="workspace_membership_unverified", retryable=False)
+
+
+def _mapping_member(raw: Any, workspace_id: str) -> dict[str, Any]:
+    """Validate the raw member before norm_member can supply permissive defaults."""
+    if not isinstance(raw, dict):
+        raise _mapping_membership_unverified()
+    emails = []
+    for key in ("email", "email_address"):
+        if key not in raw:
+            continue
+        email = raw[key]
+        if (not isinstance(email, str) or email.count("@") != 1
+                or not all(email.split("@"))
+                or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in email)):
+            raise _mapping_membership_unverified()
+        emails.append(email.lower())
+    if not emails or len(set(emails)) != 1:
+        raise _mapping_membership_unverified()
+    for key in ("id", "user_id", "account_user_id"):
+        value = raw.get(key)
+        if value is not None and (not isinstance(value, str) or value != value.strip()):
+            raise _mapping_membership_unverified()
+    if "account_id" in raw and raw["account_id"] != workspace_id:
+        raise _mapping_membership_unverified()
+    if "plan_type" in raw and raw["plan_type"] not in ("team", "business", "enterprise", "edu"):
+        raise _mapping_membership_unverified()
+    if "structure" in raw and raw["structure"] != "workspace":
+        raise _mapping_membership_unverified()
+    status = raw.get("status")
+    if "status" in raw:
+        if not isinstance(status, str) or not status or status != status.strip():
+            raise _mapping_membership_unverified()
+    elif "deactivated_time" not in raw:
+        raise _mapping_membership_unverified()
+    # Follow norm_member for explicit deactivated_time; absence proves nothing.
+    deactivated = raw.get("deactivated_time")
+    if deactivated is not None:
+        if (not isinstance(deactivated, str) or not deactivated.strip()
+                or status == "active"):
+            raise _mapping_membership_unverified()
+    return norm_member(raw)
+
+
+def read_workspace_members_for_mapping(
+    settings: Settings,
+    db: AccountDB,
+    workspace_id: str,
+    *,
+    router: ProxyHealthRouter | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Read complete live membership for one exact workspace, without repairing state.
+
+    Only configured, enabled entries with existing authorization/cookies are used.
+    The database argument is intentionally unused: snapshots cannot verify membership.
+    At most three entries and 50 pages of 100 members are read, with a 12-second
+    request timeout and no retries, session refresh, or login.
+    """
+    def check_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProtocolError("工作空间成员读取已取消", code="sub2_cancelled", retryable=False)
+
+    try:
+        check_cancel()
+        if (not isinstance(workspace_id, str) or not workspace_id
+                or workspace_id != workspace_id.strip() or workspace_id == "default"):
+            raise _mapping_membership_unverified()
+        data = team_config.load_all()
+        accounts = data.get("accounts")
+        if not isinstance(accounts, dict):
+            raise _mapping_membership_unverified()
+        attempted = 0
+        seen_profiles: set[str] = set()
+        for name in settings.mother_profiles():
+            check_cancel()
+            if attempted >= 3:
+                break
+            if name in seen_profiles:
+                continue
+            seen_profiles.add(name)
+            entry = accounts.get(name)
+            if (not isinstance(entry, dict) or entry.get("account_id") != workspace_id
+                    or entry.get("enabled", True) is not True):
+                continue
+            if "plan_type" in entry and entry["plan_type"] not in ("team", "business", "enterprise", "edu"):
+                continue
+            if "structure" in entry and entry["structure"] != "workspace":
+                continue
+            if not any(isinstance(entry.get(key), str) and entry[key].strip()
+                       for key in ("authorization", "cookie")):
+                continue
+            attempted += 1
+            profile = _apply_settings_proxy_pool({**team_config.DEFAULT_PROFILE, **entry, "name": name}, settings)
+            # Client.request starts attempt at -1: retries=0 makes exactly one attempt.
+            profile.update(auto_heal=False, timeout=12.0, retries=0, qps_delay=0)
+            check_cancel()
+            client = Client(profile=profile, router=router)
+            try:
+                client.heal = False
+                members: list[dict[str, Any]] = []
+                seen_emails: set[str] = set()
+                seen_ids: set[str] = set()
+                seen_account_user_ids: set[str] = set()
+                total = None
+                for offset in range(0, 5000, 100):
+                    check_cancel()
+                    if client.account_id != workspace_id:
+                        raise _mapping_membership_unverified()
+                    page = client.get(
+                        EP["members"].format(account_id=quote(workspace_id, safe="")),
+                        params={"offset": offset, "limit": 100},
+                        route=route_from_template(EP["members"]),
+                        extra_headers={"chatgpt-account-id": workspace_id},
+                    )
+                    check_cancel()
+                    if client.account_id != workspace_id or not isinstance(page, dict):
+                        raise _mapping_membership_unverified()
+                    page_total = page.get("total")
+                    items = page.get("items")
+                    if (type(page_total) is not int or not 0 <= page_total <= 5000
+                            or not isinstance(items, list)
+                            or (total is not None and page_total != total)):
+                        raise _mapping_membership_unverified()
+                    total = page_total
+                    if len(items) != min(100, total - offset):
+                        raise _mapping_membership_unverified()
+                    for key, expected in (("offset", offset), ("limit", 100)):
+                        if key in page and (type(page[key]) is not int or page[key] != expected):
+                            raise _mapping_membership_unverified()
+                    if "account_id" in page and page["account_id"] != workspace_id:
+                        raise _mapping_membership_unverified()
+                    for raw in items:
+                        member = _mapping_member(raw, workspace_id)
+                        for key, seen in (("email", seen_emails), ("id", seen_ids),
+                                          ("account_user_id", seen_account_user_ids)):
+                            value = member[key]
+                            if value:
+                                if value in seen:
+                                    raise _mapping_membership_unverified()
+                                seen.add(value)
+                        members.append(member)
+                    if len(members) == total:
+                        break
+                else:
+                    raise _mapping_membership_unverified()
+            except ApiError:
+                # Discard this entry's partial read; fail over only within the exact workspace.
+                check_cancel()
+                if client.account_id != workspace_id:
+                    raise _mapping_membership_unverified()
+                continue
+            finally:
+                client.session.close()
+            check_cancel()
+            return {"workspace_id": workspace_id, "members": members}
+    except ProtocolError as exc:
+        check_cancel()
+        if exc.code == "sub2_cancelled":
+            raise ProtocolError("工作空间成员读取已取消", code="sub2_cancelled", retryable=False) from None
+        raise _mapping_membership_unverified() from None
+    except Exception:
+        check_cancel()
+        raise _mapping_membership_unverified() from None
+    check_cancel()
+    raise _mapping_membership_unverified()
 
 
 def _safe_profile_slug(email: str, existing: set[str]) -> str:
