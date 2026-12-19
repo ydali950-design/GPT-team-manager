@@ -460,7 +460,12 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .healer-search-field { flex: 1 1 240px; }
 .healer-search-field input { width: 100%; min-width: 0; }
 .healer-filters > .muted-note { flex-basis: 100%; line-height: 1.6; }
-.healer-reserved { padding-top: 10px; border-top: 1px solid var(--border); }
+.healer-view-switch { max-width: 100%; margin-bottom: 12px; }
+.healer-missing-status { padding: 9px 12px; border: 1px solid rgba(245,158,11,0.38); border-radius: 9px; color: #fde68a; background: rgba(245,158,11,0.1); line-height: 1.6; overflow-wrap: anywhere; }
+.healer-missing-table { min-width: 720px; }
+.healer-missing-table th:first-child { width: 36px; }
+.healer-missing-table td { max-width: 320px; }
+.healer-credential { max-width: 180px !important; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
 .healer-counts { flex-wrap: wrap; gap: 8px; line-height: 1.6; }
 .healer-table { min-width: 880px; }
 .healer-table th:first-child { width: 36px; }

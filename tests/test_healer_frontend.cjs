@@ -27,10 +27,11 @@ function record(remote_id, overrides = {}) {
     last_healed_at: "", updated_at: "2030-03-17T12:00:00Z", can_heal: true, ...overrides };
 }
 
-function snapshot(records = [], healer = status()) {
+function snapshot(records = [], healer = status(), missing = {}) {
   const counts = {};
   for (const row of records) counts[row.state] = (counts[row.state] || 0) + 1;
-  return { ok: true, healer, records, counts };
+  return { ok: true, healer, records, counts, missing_records: [], missing_ready: false,
+    missing_error: "请先同步诊断，确认远端完整列表", ...missing };
 }
 
 function harness() {
@@ -103,10 +104,10 @@ function harness() {
   };
   return { document, get, fire, requests, respond, push, timers, intervals, storage,
     advance(ms) { now += ms; },
-    async open(records = [], healer = status()) {
+    async open(records = [], healer = status(), missing = {}) {
       push(healer);
       await fire('[data-tab="healer"]');
-      respond("/api/sub2/healer", snapshot(records, healer));
+      respond("/api/sub2/healer", snapshot(records, healer, missing));
       await tick();
     },
   };
@@ -597,4 +598,319 @@ test("SSE snapshots, manual refresh and tab changes preserve filters while pruni
   assert.equal(h.document.parses, parses);
   assert.equal(h.get("#healerTbody").children[0], row);
   assert.equal(h.requests("/api/sub2/healer").length, 4);
+});
+
+function missingRecord(cred_id, overrides = {}) {
+  return { cred_id, email: `${cred_id}@example.test`, workspace_id: "workspace-a",
+    can_push: true, message: "远端无此邮箱，可手动推送", ...overrides };
+}
+
+function missingData(records, overrides = {}) {
+  return { missing_records: records, missing_ready: true, missing_error: "", ...overrides };
+}
+
+const visibleMissingIds = (h) => Array.from(h.get("#healerMissingTbody").querySelectorAll("[data-healer-cred-id]"),
+  (input) => input.getAttribute("data-healer-cred-id"));
+
+test("missing view requires a confirmed inventory, exposes the sync entry and distinguishes unready from empty", async () => {
+  const h = harness();
+  await h.open();
+  await h.fire("#btnHealerMissingView");
+  assert.equal(h.get("#healerRemoteTableWrap").hidden, true);
+  assert.equal(h.get("#healerMissingTableWrap").hidden, false);
+  assert.equal(h.get("#healerFilterField").hidden, true);
+  assert.equal(h.get("#btnHealerRun").hidden, true);
+  assert.equal(h.get("#btnHealerPushMissing").hidden, false);
+  assert.equal(h.get("#btnHealerPushMissing").disabled, true);
+  assert.equal(h.get("#healerMissingSelectAll").disabled, true);
+  assert.match(h.get("#healerMissingStatus").textContent, /请先同步诊断，确认远端完整列表/);
+  assert.match(h.get("#healerMissingTbody").textContent, /缺失尚未确认/);
+  assert.doesNotMatch(h.get("#healerMissingTbody").textContent, /没有本地未推送账号/);
+  await h.fire("#btnHealerPushMissing");
+  assert.equal(h.requests("/api/sub2/healer/push-missing").length, 0);
+  assert.equal(h.get("#btnHealerSync").disabled, false);
+  const action = h.fire("#btnHealerSync");
+  assert.deepEqual(JSON.parse(h.requests("/api/sub2/healer/run")[0].init.body), { mode: "sync" });
+  const running = status({ active: true, phase: "syncing" });
+  h.respond("/api/sub2/healer/run", { ok: true, started: true, healer: running });
+  await action;
+  h.respond("/api/sub2/healer", snapshot([], running));
+  await tick();
+  h.push(status());
+  h.respond("/api/sub2/healer", snapshot([], status(), missingData([])));
+  await tick();
+  assert.equal(h.get("#healerMissingStatus").hidden, true);
+  assert.match(h.get("#healerMissingTbody").textContent, /没有本地未推送账号/);
+  assert.match(h.get("#healerSelection").textContent, /显示 0 \/ 总 0 条 · 当前可推送 0 条 · 已选 0 条/);
+});
+
+test("missing rows use backend can_push, local credential labels and escaped reasons without displaying secrets", async () => {
+  const h = harness();
+  const attack = '<img src=x onerror="alert(1)">';
+  const rows = [missingRecord('cred-"A', { email: attack, workspace_id: attack, message: attack,
+    access_token: "do-not-display-access", refresh_token: "do-not-display-refresh", password: "do-not-display-password" }),
+    missingRecord("blocked-material", { can_push: false, message: "缺少完整 OAuth 凭证，请先获取凭证" }),
+    missingRecord("blocked-multi", { can_push: false, message: "同邮箱多空间，跳过补推" }),
+    missingRecord("blocked-running", { can_push: false, message: "本地账号有任务运行，请稍后重试" })];
+  await h.open([], status(), missingData(rows));
+  await h.fire("#btnHealerMissingView");
+  assert.match(h.get("#healerMissingTableWrap").textContent, /本地凭证/);
+  assert.doesNotMatch(h.get("#healerMissingTableWrap").textContent, /远端 ID|do-not-display/);
+  assert.equal(h.get("#healerMissingTableWrap").querySelector("img"), null);
+  assert.ok(h.get("#healerMissingTbody").innerHTML.includes("&lt;img"));
+  assert.ok(h.get("#healerMissingTbody").innerHTML.includes("&quot;A"));
+  assert.match(h.get("#healerMissingTbody").textContent, /缺少完整 OAuth.*同邮箱多空间，跳过补推/s);
+  const checkboxes = Array.from(h.get("#healerMissingTbody").querySelectorAll("[data-healer-cred-id]"));
+  assert.deepEqual(checkboxes.map((input) => input.disabled), [false, true, true, true]);
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  assert.match(h.get("#healerSelection").textContent, /当前可推送 1 条 · 已选 1 条/);
+  await h.fire("#btnHealerClear");
+  await h.fire("#btnHealerPushMissing");
+  assert.equal(h.requests("/api/sub2/healer/push-missing").length, 0);
+  assert.match(h.get("#healerError").textContent, /空选择不会执行全量推送/);
+});
+
+test("missing search covers email, workspace and credential ID, prunes hidden choices and resets locally", async () => {
+  const h = harness();
+  const rows = [missingRecord("cred-alpha", { email: "Alpha@example.test", workspace_id: "space-east" }),
+    missingRecord("cred-beta", { workspace_id: "space-west" }), missingRecord("cred-blocked", { can_push: false })];
+  await h.open([], status(), missingData(rows));
+  await h.fire("#btnHealerMissingView");
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  await h.fire("#healerSearch", "input", { value: "  ALPHA@  " });
+  assert.deepEqual(visibleMissingIds(h), ["cred-alpha"]);
+  assert.match(h.get("#healerSelection").textContent, /显示 1 \/ 总 3 条 · 当前可推送 1 条 · 已选 1 条/);
+  await h.fire("#healerSearch", "input", { value: "space-west" });
+  assert.deepEqual(visibleMissingIds(h), ["cred-beta"]);
+  assert.match(h.get("#healerSelection").textContent, /已选 0 条/);
+  await h.fire("#healerSearch", "input", { value: "cred-alpha" });
+  assert.deepEqual(visibleMissingIds(h), ["cred-alpha"]);
+  assert.equal(h.get('[data-healer-cred-id="cred-alpha"]').checked, false);
+  await h.fire("#healerSearch", "input", { value: "not-a-match" });
+  assert.match(h.get("#healerMissingTbody").textContent, /没有匹配的本地凭证.*清除筛选/);
+  await h.fire("#btnHealerPushMissing");
+  assert.equal(h.requests("/api/sub2/healer/push-missing").length, 0);
+  await h.fire("#btnHealerResetFilters");
+  assert.equal(h.get("#healerSearch").value, "");
+  assert.deepEqual(visibleMissingIds(h), rows.map((row) => row.cred_id));
+  assert.match(h.get("#healerSelection").textContent, /已选 0 条/);
+  assert.equal(h.requests("/api/sub2/healer").length, 1);
+});
+
+test("view switches isolate same-looking remote and credential IDs, clear choices and preserve each view's filters", async () => {
+  const h = harness();
+  const rows = [missingRecord("1", { email: "same@example.test" })];
+  // The backend owns missing-email diagnosis; the frontend must not infer it from remote rows.
+  await h.open([record("1", { email: "same@example.test" })], status(), missingData(rows));
+  await h.fire("#healerFilter", "change", { value: "needs_relogin" });
+  await h.fire("#healerSearch", "input", { value: "same" });
+  await h.fire("#healerSelectAll", "change", { checked: true });
+  await h.fire("#btnHealerPushMissing");
+  assert.equal(h.requests("/api/sub2/healer/push-missing").length, 0);
+  await h.fire("#btnHealerMissingView");
+  assert.equal(h.get("#healerSearch").value, "");
+  assert.equal(h.get('[data-healer-cred-id="1"]').checked, false);
+  assert.equal(h.get('[data-healer-cred-id="1"]').disabled, false);
+  await h.fire("#btnHealerRun");
+  assert.equal(h.requests("/api/sub2/healer/run").length, 0);
+  await h.fire("#healerSearch", "input", { value: "workspace-a" });
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  assert.match(h.get("#healerSelection").textContent, /已选 1 条/);
+  await h.fire("#btnHealerRemoteView");
+  assert.equal(h.get("#healerFilter").value, "needs_relogin");
+  assert.equal(h.get("#healerSearch").value, "same");
+  assert.equal(h.get('[data-healer-id="1"]').checked, false);
+  await h.fire("#btnHealerMissingView");
+  assert.equal(h.get("#healerSearch").value, "workspace-a");
+  assert.equal(h.get('[data-healer-cred-id="1"]').checked, false);
+  await h.fire("#btnHealerResetFilters");
+  await h.fire("#btnHealerRemoteView");
+  assert.equal(h.get("#healerFilter").value, "needs_relogin");
+  assert.equal(h.get("#healerSearch").value, "same");
+});
+
+test("push sends only visible selected credential strings and suppresses duplicate and cross-mode actions", async () => {
+  const h = harness();
+  const rows = [missingRecord("cred-A:9007199254740993", { workspace_id: "east" }),
+    missingRecord("cred-B", { workspace_id: "west" }), missingRecord("cred-C", { workspace_id: "east", can_push: false })];
+  await h.open([], status(), missingData(rows));
+  await h.fire("#btnHealerMissingView");
+  await h.fire("#healerSearch", "input", { value: "east" });
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  const action = h.fire("#btnHealerPushMissing");
+  await h.fire("#btnHealerPushMissing");
+  await h.fire("#btnHealerSync");
+  await h.fire("#btnHealerRun");
+  assert.equal(h.requests("/api/sub2/healer/push-missing").length, 1);
+  assert.equal(h.requests("/api/sub2/healer/run").length, 0);
+  const request = h.requests("/api/sub2/healer/push-missing")[0];
+  assert.equal(request.init.method, "POST");
+  assert.deepEqual(JSON.parse(request.init.body), { credential_ids: ["cred-A:9007199254740993"] });
+  assert.equal(h.get("#healerMissingSelectAll").disabled, true);
+  assert.equal(h.get('[data-healer-cred-id="cred-A:9007199254740993"]').disabled, true);
+  assert.equal(h.get("#btnHealerPushMissing").disabled, true);
+  const running = status({ active: true, phase: "pushing", total: 1 });
+  h.respond(request.url, { ok: true, started: true, healer: running });
+  await action;
+  h.respond("/api/sub2/healer", snapshot([], running, missingData(rows)));
+  await tick();
+  assert.match(h.get("#healerStatus").textContent, /补推中/);
+  assert.match(h.get("#healerProgress").textContent, /进度 0\/1/);
+  assert.match(h.get("#healerSelection").textContent, /已选 0 条/);
+  assert.match(h.get("#healerNotice").textContent, /补推已启动/);
+  assert.equal(h.get("#btnHealerStop").disabled, false);
+  const stop = h.fire("#btnHealerStop");
+  const stopping = { ...running, phase: "stopping" };
+  h.respond("/api/sub2/healer/stop", { ok: true, healer: stopping });
+  await stop;
+  h.respond("/api/sub2/healer", snapshot([], stopping, missingData(rows)));
+  await tick();
+  assert.match(h.get("#healerStatus").textContent, /正在停止/);
+  assert.equal(h.get("#btnHealerStop").disabled, true);
+});
+
+test("missing loading and running jobs block row selection, select-all and push even through direct handlers", async () => {
+  const h = harness();
+  const rows = [missingRecord("cred-a")];
+  await h.open([], status(), missingData(rows));
+  await h.fire("#btnHealerMissingView");
+  const refresh = h.fire("#btnHealerRefresh");
+  assert.equal(h.get('[data-healer-cred-id="cred-a"]').disabled, true);
+  assert.equal(h.get("#healerMissingSelectAll").disabled, true);
+  assert.equal(h.get("#btnHealerPushMissing").disabled, true);
+  await h.fire('[data-healer-cred-id="cred-a"]', "change", { checked: true });
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  await h.fire("#btnHealerPushMissing");
+  assert.equal(h.requests("/api/sub2/healer/push-missing").length, 0);
+  h.respond("/api/sub2/healer", snapshot([], status(), missingData(rows)));
+  await refresh;
+  assert.match(h.get("#healerSelection").textContent, /已选 0 条/);
+  const running = status({ active: true, phase: "pushing", total: 1 });
+  h.push(running);
+  h.respond("/api/sub2/healer", snapshot([], running, missingData(rows)));
+  await tick();
+  assert.equal(h.get('[data-healer-cred-id="cred-a"]').disabled, true);
+  await h.fire('[data-healer-cred-id="cred-a"]', "change", { checked: true });
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  await h.fire("#btnHealerPushMissing");
+  assert.equal(h.requests("/api/sub2/healer/push-missing").length, 0);
+  assert.match(h.get("#healerSelection").textContent, /已选 0 条/);
+});
+
+test("missing readiness loss and GET failures invalidate stale choices and show the backend reason safely", async () => {
+  const h = harness();
+  const rows = [missingRecord("cred-a")];
+  const error = '远端账号缺少邮箱，无法确认缺失 <img src=x onerror="alert(1)">';
+  await h.open([], status(), missingData(rows));
+  await h.fire("#btnHealerMissingView");
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  let refresh = h.fire("#btnHealerRefresh");
+  h.respond("/api/sub2/healer", snapshot([], status(), missingData(rows, { missing_ready: false, missing_error: error })));
+  await refresh;
+  assert.equal(h.get("#healerMissingStatus").textContent, error);
+  assert.equal(h.get("#healerMissingStatus").querySelector("img"), null);
+  assert.equal(h.get('[data-healer-cred-id="cred-a"]').disabled, true);
+  assert.match(h.get("#healerSelection").textContent, /当前可推送 0 条 · 已选 0 条/);
+  await h.fire("#btnHealerPushMissing");
+  assert.equal(h.requests("/api/sub2/healer/push-missing").length, 0);
+  refresh = h.fire("#btnHealerRefresh");
+  h.respond("/api/sub2/healer", snapshot([], status(), missingData(rows)));
+  await refresh;
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  refresh = h.fire("#btnHealerRefresh");
+  h.respond("/api/sub2/healer", { ok: false, error: "读取失败" }, 503);
+  await refresh;
+  assert.equal(h.get("#btnHealerPushMissing").disabled, true);
+  assert.match(h.get("#healerSelection").textContent, /当前可推送 0 条 · 已选 0 条/);
+  assert.match(h.get("#healerError").textContent, /读取失败/);
+  assert.match(h.get("#healerMissingStatus").textContent, /缺失列表刷新失败/);
+  assert.equal(h.get("#btnHealerRefresh").disabled, false);
+});
+
+test("SSE removes pushed or newly blocked missing selections while preserving search and a config draft", async () => {
+  const h = harness();
+  const rows = [missingRecord("cred-a"), missingRecord("cred-b"), missingRecord("other")];
+  await h.open([], status(), missingData(rows));
+  await h.fire("#btnHealerMissingView");
+  await h.fire("#healerSearch", "input", { value: "cred-" });
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  await h.fire("#healerInterval", "input", { value: "600" });
+  const finished = status({ processed: 2, total: 2, succeeded: 1, skipped: 1 });
+  h.push(finished);
+  h.respond("/api/sub2/healer", snapshot([record("22")], finished,
+    missingData([{ ...rows[1], can_push: false, message: "同邮箱多空间，跳过补推" }, rows[2]])));
+  await tick();
+  assert.deepEqual(visibleMissingIds(h), ["cred-b"]);
+  assert.equal(h.get('[data-healer-cred-id="cred-b"]').disabled, true);
+  assert.match(h.get("#healerSelection").textContent, /显示 1 \/ 总 2 条 · 当前可推送 0 条 · 已选 0 条/);
+  assert.equal(h.get("#healerSearch").value, "cred-");
+  assert.equal(h.get("#healerInterval").value, "600");
+  assert.match(h.get("#healerConfigHint").textContent, /未保存/);
+  await h.fire("#btnHealerPushMissing");
+  assert.equal(h.requests("/api/sub2/healer/push-missing").length, 0);
+  const row = h.get("#healerMissingTbody").children[0];
+  const parses = h.document.parses;
+  h.push(finished, { stats: { total: 999 } });
+  assert.equal(h.get("#healerMissingTbody").children[0], row);
+  assert.equal(h.document.parses, parses);
+  assert.equal(h.requests("/api/sub2/healer").length, 2);
+});
+
+test("push rechecks visible credential IDs even when hidden-document rendering left an older selection", async () => {
+  const h = harness();
+  const rows = [missingRecord("cred-a"), missingRecord("cred-b")];
+  await h.open([], status(), missingData(rows));
+  await h.fire("#btnHealerMissingView");
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  h.document.hidden = true;
+  await h.fire("#healerSearch", "input", { value: "cred-b" });
+  assert.match(h.get("#healerSelection").textContent, /已选 2 条/, "rendering has not pruned the selection yet");
+  h.document.hidden = false;
+  const action = h.fire("#btnHealerPushMissing");
+  const request = h.requests("/api/sub2/healer/push-missing")[0];
+  assert.deepEqual(JSON.parse(request.init.body), { credential_ids: ["cred-b"] });
+  // An in-flight response must not restore a selection after switching modes.
+  await h.fire("#btnHealerRemoteView");
+  h.respond(request.url, { ok: true, started: true, healer: status({ active: true, phase: "pushing" }) });
+  await action;
+  h.respond("/api/sub2/healer", snapshot([], status(), missingData(rows)));
+  await tick();
+  assert.equal(h.get("#healerMissingTableWrap").hidden, true);
+  await h.fire("#btnHealerMissingView");
+  assert.equal(h.get("#healerSearch").value, "cred-b");
+  assert.match(h.get("#healerSelection").textContent, /已选 0 条/);
+});
+
+test("busy push responses retain concrete feedback and preserve visible choices for a retry", async () => {
+  const h = harness();
+  const rows = [missingRecord("cred-a")];
+  await h.open([], status(), missingData(rows));
+  await h.fire("#btnHealerMissingView");
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  const action = h.fire("#btnHealerPushMissing");
+  h.respond("/api/sub2/healer/push-missing", { ok: false, busy: true, error: "有其他业务任务运行，请稍后再试" }, 409);
+  await action;
+  h.respond("/api/sub2/healer", snapshot([], status(), missingData(rows)));
+  await tick();
+  assert.match(h.get("#healerError").textContent, /任务忙.*有其他业务任务运行/);
+  assert.equal(h.get('[data-healer-cred-id="cred-a"]').checked, true);
+  assert.equal(h.get("#btnHealerPushMissing").disabled, false);
+  assert.equal(h.get("#btnHealerPushMissing").textContent, "推送已选缺失");
+});
+
+test("missing eligibility uses strict readiness and can_push booleans and never normalizes credential IDs", async () => {
+  const h = harness();
+  const rows = [missingRecord("cred-a"), missingRecord(" cred-b"), missingRecord("cred-c "),
+    missingRecord(""), missingRecord(12), missingRecord("cred-d", { can_push: "true" })];
+  await h.open([], status(), missingData(rows, { missing_ready: "true" }));
+  await h.fire("#btnHealerMissingView");
+  assert.match(h.get("#healerSelection").textContent, /当前可推送 0 条/);
+  const refresh = h.fire("#btnHealerRefresh");
+  h.respond("/api/sub2/healer", snapshot([], status(), missingData(rows)));
+  await refresh;
+  const inputs = Array.from(h.get("#healerMissingTbody").querySelectorAll("[data-healer-cred-id]"));
+  assert.deepEqual(inputs.map((input) => input.disabled), [false, true, true, true, true, true]);
+  assert.deepEqual(visibleMissingIds(h), ["cred-a", " cred-b", "cred-c ", "", "12", "cred-d"]);
+  await h.fire("#healerMissingSelectAll", "change", { checked: true });
+  assert.match(h.get("#healerSelection").textContent, /当前可推送 1 条 · 已选 1 条/);
 });

@@ -49,6 +49,12 @@
     healerSelectedIds: new Set(),
     healerFilter: "all",
     healerSearch: "",
+    healerView: "remote",
+    healerMissingRecords: [],
+    healerMissingReady: false,
+    healerMissingError: "",
+    healerMissingSearch: "",
+    healerMissingSelectedIds: new Set(),
     healerLoaded: false,
     healerLoading: false,
     healerNeedsRefresh: true,
@@ -1018,17 +1024,42 @@
     state.healerNeedsRefresh = true;
   }
 
+  function healerMissingRecordView() {
+    const query = state.healerMissingSearch.trim().toLowerCase();
+    const records = state.healerMissingRecords.filter((r) => !query
+      || [r.email, r.workspace_id, r.cred_id].some((value) => String(value ?? "").toLowerCase().includes(query)));
+    // Missing-account eligibility is supplied by the backend's complete inventory.
+    const selectable = new Set(records.filter((r) => state.healerMissingReady && r.can_push === true
+      && typeof r.cred_id === "string" && r.cred_id.length > 0 && r.cred_id === r.cred_id.trim()).map((r) => r.cred_id));
+    return { records, selectable };
+  }
+
   function renderSub2Healer() {
     clearTimeout(state.healerCooldownTimer);
     state.healerCooldownTimer = null;
     if (!healerVisible()) return;
     const h = state.sub2Healer;
     const busy = Boolean(state.healerAction || h?.active);
-    const { records, selectable } = healerRecordView();
-    for (const id of state.healerSelectedIds) {
-      if (!selectable.has(id)) state.healerSelectedIds.delete(id);
+    const missing = state.healerView === "missing";
+    const { records, selectable } = missing ? healerMissingRecordView() : healerRecordView();
+    const selected = missing ? state.healerMissingSelectedIds : state.healerSelectedIds;
+    for (const id of selected) {
+      if (!selectable.has(id)) selected.delete(id);
     }
-    const phases = { idle: "空闲", syncing: "同步诊断中", healing: "自愈中", stopping: "正在停止", stopped: "已停止" };
+    setProperty($("#btnHealerRemoteView"), "className", `pill filter${missing ? "" : " active"}`);
+    setProperty($("#btnHealerMissingView"), "className", `pill filter${missing ? " active" : ""}`);
+    setProperty($("#btnHealerRemoteView"), "ariaPressed", String(!missing));
+    setProperty($("#btnHealerMissingView"), "ariaPressed", String(missing));
+    setProperty($("#healerFilterField"), "hidden", missing);
+    setProperty($("#healerSearch"), "placeholder", missing ? "邮箱 / 工作空间 / 本地凭证 ID" : "邮箱 / 远端 ID / 工作空间");
+    setProperty($("#healerFilterHint"), "textContent", missing
+      ? "全选仅勾选当前可见且可推送的本地凭证；隐藏项自动取消勾选。"
+      : "全选仅勾选当前可见且可自愈的账号；隐藏项自动取消勾选。");
+    setProperty($("#healerRemoteTableWrap"), "hidden", missing);
+    setProperty($("#healerMissingTableWrap"), "hidden", !missing);
+    setProperty($("#healerMissingStatus"), "hidden", !missing || state.healerMissingReady);
+    setProperty($("#healerMissingStatus"), "textContent", state.healerMissingError || "请先同步诊断，确认远端完整列表后才能判断本地账号是否缺失。");
+    const phases = { idle: "空闲", syncing: "同步诊断中", healing: "自愈中", pushing: "补推中", stopping: "正在停止", stopped: "已停止" };
     setProperty($("#healerStatus"), "textContent", h
       ? `${phases[h.phase] || h.phase} · 自动巡检${h.enabled ? "已开启" : "已关闭"}` : "正在读取状态");
     setProperty($("#healerStatus"), "className", `pill ${h?.active ? "warn" : "muted"}`);
@@ -1053,17 +1084,40 @@
     setProperty($("#btnHealerRefresh"), "disabled", state.healerLoading || Boolean(state.healerAction));
     setProperty($("#btnHealerSync"), "disabled", !h || busy || state.healerLoading);
     setProperty($("#btnHealerSync"), "textContent", state.healerAction === "sync" ? "提交中…" : "同步诊断");
-    setProperty($("#btnHealerRun"), "disabled", !h || busy || state.healerLoading || !state.healerSelectedIds.size);
+    setProperty($("#btnHealerRun"), "hidden", missing);
+    setProperty($("#btnHealerRun"), "disabled", missing || !h || busy || state.healerLoading || !state.healerSelectedIds.size);
     setProperty($("#btnHealerRun"), "textContent", state.healerAction === "heal" ? "提交中…" : "自愈已选");
+    setProperty($("#btnHealerPushMissing"), "hidden", !missing);
+    setProperty($("#btnHealerPushMissing"), "disabled", !missing || !h || busy || state.healerLoading || !state.healerMissingReady || !selected.size);
+    setProperty($("#btnHealerPushMissing"), "textContent", state.healerAction === "push-missing" ? "提交中…" : "推送已选缺失");
     setProperty($("#btnHealerStop"), "disabled", !h?.active || Boolean(state.healerAction) || h.phase === "stopping");
-    setProperty($("#btnHealerClear"), "disabled", !state.healerSelectedIds.size || Boolean(state.healerAction));
-    setProperty($("#healerSelection"), "textContent", `显示 ${records.length} / 总 ${state.healerRecords.length} 条 · 当前可自愈 ${selectable.size} 条 · 已选 ${state.healerSelectedIds.size} 条`);
-    setProperty($("#btnHealerResetFilters"), "disabled", state.healerFilter === "all" && !state.healerSearch);
-    setProperty($("#healerSelectAll"), "checked", selectable.size > 0 && state.healerSelectedIds.size === selectable.size);
-    setProperty($("#healerSelectAll"), "indeterminate", state.healerSelectedIds.size > 0 && state.healerSelectedIds.size < selectable.size);
-    setProperty($("#healerSelectAll"), "disabled", busy || state.healerLoading || !selectable.size);
-    setProperty($("#healerCounts"), "textContent", Object.entries(state.healerCounts)
+    setProperty($("#btnHealerClear"), "disabled", !selected.size || Boolean(state.healerAction));
+    setProperty($("#healerSelection"), "textContent", `显示 ${records.length} / 总 ${missing ? state.healerMissingRecords.length : state.healerRecords.length} 条 · 当前${missing ? "可推送" : "可自愈"} ${selectable.size} 条 · 已选 ${selected.size} 条`);
+    setProperty($("#btnHealerResetFilters"), "disabled", missing ? !state.healerMissingSearch : state.healerFilter === "all" && !state.healerSearch);
+    const selectAll = $(missing ? "#healerMissingSelectAll" : "#healerSelectAll");
+    setProperty(selectAll, "checked", selectable.size > 0 && selected.size === selectable.size);
+    setProperty(selectAll, "indeterminate", selected.size > 0 && selected.size < selectable.size);
+    setProperty(selectAll, "disabled", busy || state.healerLoading || !selectable.size);
+    setProperty($(missing ? "#healerSelectAll" : "#healerMissingSelectAll"), "disabled", true);
+    setProperty($("#healerCounts"), "textContent", missing ? (state.healerMissingReady ? "远端完整列表已确认" : "远端缺失尚未确认") : Object.entries(state.healerCounts)
       .map(([key, count]) => `${healerStates.get(key) || key} ${count}`).join(" · "));
+    setProperty($("#healerTableHint"), "textContent", missing ? "仅手动补推勾选的本地凭证；禁推原因见列表"
+      : "仅处理勾选项；待回写 / 待验证可在冷却结束后继续");
+    if (missing) {
+      renderKeyedHtml($("#healerMissingTbody"), records.map((r) => {
+        const allowed = selectable.has(r.cred_id);
+        return [r.cred_id, `<tr>
+          <td><input type="checkbox" data-healer-cred-id="${esc(r.cred_id)}" aria-label="选择本地凭证 ${esc(r.cred_id)}" ${selected.has(r.cred_id) ? "checked" : ""} ${!allowed || busy || state.healerLoading ? "disabled" : ""}></td>
+          <td class="email-text">${esc(r.email || "未提供邮箱")}</td>
+          <td class="healer-credential">${esc(r.cred_id)}</td>
+          <td class="healer-workspace">${esc(r.workspace_id || "—")}</td>
+          <td><span class="pill ${allowed ? "ok" : "muted"}">${!state.healerMissingReady ? "缺失未确认" : allowed ? "可推送" : "不可推送"}</span><div class="healer-reason">${esc(r.message || "—")}</div></td>
+        </tr>`];
+      }), `<tr><td colspan="5" class="empty-cell">${state.healerLoading ? "正在读取本地未推送记录…" : !state.healerMissingReady
+        ? "缺失尚未确认，请先点击「同步诊断」" : state.healerMissingRecords.length
+        ? "没有匹配的本地凭证，请调整搜索条件或点击「清除筛选」" : "没有本地未推送账号"}</td></tr>`);
+      return;
+    }
     const now = Date.now() / 1000;
     renderKeyedHtml($("#healerTbody"), records.map((r) => {
       const allowed = selectable.has(r.remote_id);
@@ -1104,9 +1158,14 @@
       state.sub2Healer = data.healer;
       state.healerRecords = data.records;
       state.healerCounts = data.counts;
+      state.healerMissingRecords = data.missing_records || [];
+      state.healerMissingReady = data.missing_ready === true;
+      state.healerMissingError = data.missing_error || "";
       state.healerLoaded = true;
     } catch (err) {
       state.healerError = `诊断记录刷新失败：${err.message}`;
+      state.healerMissingReady = false;
+      state.healerMissingError = "缺失列表刷新失败，请刷新列表或重新同步诊断后再推送。";
     } finally {
       state.healerLoading = false;
       renderSub2Healer();
@@ -1116,8 +1175,9 @@
 
   async function submitHealerAction(action, body) {
     if (state.healerAction) return;
-    if (["sync", "heal"].includes(action) && (state.sub2Healer?.active || state.healerLoading)) return;
+    if (["sync", "heal", "push-missing"].includes(action) && (state.sub2Healer?.active || state.healerLoading)) return;
     if (action === "heal") {
+      if (state.healerView !== "remote") return;
       const ids = [...healerRecordView().selectable].filter((id) => state.healerSelectedIds.has(id));
       if (!ids.length) {
         state.healerError = "请先勾选可自愈账号，空选择不会执行全量自愈";
@@ -1125,6 +1185,17 @@
         return;
       }
       body = { mode: "heal", remote_ids: ids };
+    }
+    if (action === "push-missing") {
+      if (state.healerView !== "missing") return;
+      const ids = [...healerMissingRecordView().selectable].filter((id) => state.healerMissingSelectedIds.has(id));
+      if (!state.healerMissingReady || !ids.length) {
+        state.healerError = state.healerMissingReady ? "请先勾选可推送的本地凭证，空选择不会执行全量推送"
+          : state.healerMissingError || "请先同步诊断，确认远端完整列表";
+        renderSub2Healer();
+        return;
+      }
+      body = { credential_ids: ids };
     }
     state.healerAction = action;
     state.healerRevision++;
@@ -1137,9 +1208,11 @@
       const data = await api(`/api/sub2/healer/${endpoint}`, { method: "POST", body });
       if (revision === state.healerRevision) updateHealerStatus(data.healer);
       if (action === "heal") state.healerSelectedIds.clear();
+      if (action === "push-missing") state.healerMissingSelectedIds.clear();
       if (action === "config") state.healerConfigDirty = false;
       state.healerNotice = action === "config" ? "巡检配置已保存" : action === "stop"
-        ? "已请求停止；开启自动巡检时，后续仍会按间隔运行" : action === "sync" ? "同步诊断已启动" : "已选账号自愈已启动";
+        ? "已请求停止；开启自动巡检时，后续仍会按间隔运行" : action === "sync" ? "同步诊断已启动"
+        : action === "push-missing" ? "已选本地凭证补推已启动" : "已选账号自愈已启动";
     } catch (err) {
       state.healerError = `${err.status === 409 ? "任务忙，请稍后重试：" : "操作失败："}${err.message}`;
     } finally {
@@ -1150,20 +1223,35 @@
   }
 
   function bindHealerEvents() {
+    function switchHealerView(view) {
+      if (state.healerView === view) return;
+      state.healerView = view;
+      state.healerSelectedIds.clear();
+      state.healerMissingSelectedIds.clear();
+      setProperty($("#healerSearch"), "value", view === "missing" ? state.healerMissingSearch : state.healerSearch);
+      renderSub2Healer();
+    }
+    $("#btnHealerRemoteView")?.addEventListener("click", () => switchHealerView("remote"));
+    $("#btnHealerMissingView")?.addEventListener("click", () => switchHealerView("missing"));
     setHtml($("#healerFilter"), '<option value="all">全部状态</option><option value="can_heal">仅可自愈</option>'
       + [...healerStates].map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join(""));
     $("#healerFilter")?.addEventListener("change", (e) => {
+      if (state.healerView !== "remote") return;
       state.healerFilter = e.target.value;
       renderSub2Healer();
     });
     $("#healerSearch")?.addEventListener("input", (e) => {
-      state.healerSearch = e.target.value;
+      if (state.healerView === "missing") state.healerMissingSearch = e.target.value;
+      else state.healerSearch = e.target.value;
       renderSub2Healer();
     });
     $("#btnHealerResetFilters")?.addEventListener("click", () => {
-      state.healerFilter = "all";
-      state.healerSearch = "";
-      setProperty($("#healerFilter"), "value", "all");
+      if (state.healerView === "missing") state.healerMissingSearch = "";
+      else {
+        state.healerFilter = "all";
+        state.healerSearch = "";
+        setProperty($("#healerFilter"), "value", "all");
+      }
       setProperty($("#healerSearch"), "value", "");
       renderSub2Healer();
     });
@@ -1173,12 +1261,15 @@
     });
     $("#btnHealerSync")?.addEventListener("click", () => submitHealerAction("sync", { mode: "sync" }));
     $("#btnHealerRun")?.addEventListener("click", () => submitHealerAction("heal"));
+    $("#btnHealerPushMissing")?.addEventListener("click", () => submitHealerAction("push-missing"));
     $("#btnHealerStop")?.addEventListener("click", () => submitHealerAction("stop", {}));
     $("#btnHealerClear")?.addEventListener("click", () => {
       state.healerSelectedIds.clear();
+      state.healerMissingSelectedIds.clear();
       renderSub2Healer();
     });
     $("#healerTbody")?.addEventListener("change", (e) => {
+      if (state.healerView !== "remote" || state.healerLoading || state.healerAction || state.sub2Healer?.active) return;
       const input = e.target.closest("[data-healer-id]");
       if (!input || input.disabled) return;
       const id = input.getAttribute("data-healer-id");
@@ -1187,8 +1278,22 @@
       renderSub2Healer();
     });
     $("#healerSelectAll")?.addEventListener("change", (e) => {
-      if (e.target.disabled) return;
+      if (state.healerView !== "remote" || e.target.disabled || state.healerLoading || state.healerAction || state.sub2Healer?.active) return;
       state.healerSelectedIds = e.target.checked ? healerRecordView().selectable : new Set();
+      renderSub2Healer();
+    });
+    $("#healerMissingTbody")?.addEventListener("change", (e) => {
+      if (state.healerView !== "missing" || state.healerLoading || state.healerAction || state.sub2Healer?.active) return;
+      const input = e.target.closest("[data-healer-cred-id]");
+      if (!input || input.disabled) return;
+      const id = input.getAttribute("data-healer-cred-id");
+      if (!healerMissingRecordView().selectable.has(id)) return;
+      if (input.checked) state.healerMissingSelectedIds.add(id); else state.healerMissingSelectedIds.delete(id);
+      renderSub2Healer();
+    });
+    $("#healerMissingSelectAll")?.addEventListener("change", (e) => {
+      if (state.healerView !== "missing" || e.target.disabled || state.healerLoading || state.healerAction || state.sub2Healer?.active) return;
+      state.healerMissingSelectedIds = e.target.checked ? healerMissingRecordView().selectable : new Set();
       renderSub2Healer();
     });
     for (const id of ["healerEnabled", "healerInterval", "healerConcurrency"]) {
