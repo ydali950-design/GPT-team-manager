@@ -445,9 +445,13 @@ class Sub2Healer:
                     raise ValueError("远端创建响应缺少有效 ID，请同步核对，未写入本地映射")
                 if not self._unchanged(cfg):
                     raise ValueError("推送期间目标配置已变化，未绑定旧目标 ID，请同步核对")
-                created = self._classify(client.get_account(sid))
+                detail = client.get_account(sid)
+                created = self._classify(detail)
+                credentials = detail.get("credentials") or {}
+                workspace_ids = [credentials[key] for key in ("chatgpt_account_id", "account_id") if key in credentials]
                 if (created["remote_id"] != sid or created["email"] != seat["email"]
-                        or created["workspace_id"] != seat["workspace_id"]):
+                        or not workspace_ids or any(type(wid) is not str or wid != seat["workspace_id"]
+                                                   for wid in workspace_ids)):
                     raise ValueError("远端创建后的身份核对失败，未写入本地映射，请同步核对")
                 if not self._unchanged(cfg):
                     raise ValueError("推送期间目标配置已变化，未绑定旧目标 ID，请同步核对")

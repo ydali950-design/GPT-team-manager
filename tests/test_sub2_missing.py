@@ -97,9 +97,11 @@ def test_patrol_never_pushes_missing_local_accounts(case):
 
 def test_missing_push_only_uses_selected_ids_and_repeated_push_is_skipped(case):
     configure_missing(case)
-    case.db.import_lines("unselected@example.test----fixture-password")
+    imported = case.db.import_lines("unselected@example.test----fixture-password----JBSWY3DPEHPK3PXP")
+    assert imported["added"] == 1
     other = case.db.upsert_seat_credential("unselected@example.test", "space-unselected", seat_status="active",
                                          plan_type="team", access_token="other-at", refresh_token="other-rt")
+    assert any(r["cred_id"] == other and r["can_push"] for r in case.healer._missing_rows([]))
     assert run(case)["succeeded"] == 1
     assert case.db.get_seat_credential(other)["sub2_account_id"] == ""
     assert run(case)["skipped"] == 1
@@ -256,7 +258,9 @@ def test_create_business_error_never_returns_success_id():
     assert err.value.code == "sub2_invalid_account"
 
 
-@pytest.mark.parametrize("field,value", [("email", "other@example.test"), ("chatgpt_account_id", "other-space")])
+@pytest.mark.parametrize("field,value", [("email", "other@example.test"), ("chatgpt_account_id", "other-space"),
+                                       ("chatgpt_account_id", " space-a "), ("chatgpt_account_id", 1),
+                                       ("account_id", "other-space")])
 def test_created_identity_is_verified_before_binding(case, field, value):
     configure_missing(case)
     create = case.fake.push_missing_oauth_result.side_effect
