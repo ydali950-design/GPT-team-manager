@@ -579,12 +579,13 @@ class AccountDB:
                     ).fetchone() is not None):
                 return 0
             account_changed = account["team_account_id"] == seat["workspace_id"]
-            if account_changed and account["sub2_account_id"] not in ("", old_id):
+            account_mapping_will_change = account_changed and account["sub2_account_id"] in ("", old_id)
+            if account_changed and account["sub2_account_id"] not in ("", old_id, remote_id):
                 return 0
             now = utc_now()
             conn.execute("UPDATE seat_credentials SET sub2_account_id=?,updated_at=? WHERE id=?",
                          (remote_id, now, seat["id"]))
-            if account_changed:
+            if account_mapping_will_change:
                 conn.execute("UPDATE child_accounts SET sub2_account_id=?,updated_at=? WHERE id=?",
                              (remote_id, now, account["id"]))
             cur = conn.execute(
@@ -594,7 +595,7 @@ class AccountDB:
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_id, source, seat["id"], account["id"], seat["email"], seat["workspace_id"],
                  account["team_account_id"], old_id, remote_id, account["sub2_account_id"],
-                 int(account_changed), now),
+                 int(account_mapping_will_change), now),
             )
             audit_id = int(cur.lastrowid)
         self.notify_change()

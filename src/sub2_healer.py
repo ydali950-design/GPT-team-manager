@@ -353,8 +353,9 @@ class Sub2Healer:
             return _BLOCK_MESSAGES["ambiguous"], seat, account
         if account.get("status") in {"queued", "running", "retry_wait"}:
             return "本地账号有任务运行，请稍后重试", seat, account
+        primary_id = str(account.get("sub2_account_id") or "")
         if (account.get("team_account_id") == seat["workspace_id"]
-                and str(account.get("sub2_account_id") or "") not in ("", old_id)):
+                and primary_id not in ("", old_id, row["remote_id"])):
             return "本地账号主映射与席位映射不同，需人工核对", seat, account
         return "", seat, account
 

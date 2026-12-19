@@ -129,6 +129,21 @@ def test_unrelated_primary_is_never_written_even_after_later_mapping_change(stor
     assert rows(stored)[1] == unrelated
 
 
+def test_existing_target_primary_is_preserved_while_stale_seat_is_repaired(stored):
+    db, aid, cid = stored
+    db.update_fields(aid, sub2_account_id=NEW_ID)
+    before_account = rows(stored)[1]
+    audit_id = repair(stored)
+    assert audit_id > 0
+    assert rows(stored)[0]["sub2_account_id"] == NEW_ID
+    assert rows(stored)[1] == before_account
+    audit = db.list_sub2_mapping_audit(SOURCE, RUN_ID)[0]
+    assert audit["account_old_remote_id"] == NEW_ID and audit["account_changed"] == 0
+    assert db.rollback_sub2_mapping(audit_id, SOURCE)
+    assert rows(stored)[0]["sub2_account_id"] == OLD_ID
+    assert rows(stored)[1] == before_account
+
+
 def test_audit_insert_failure_rolls_back_both_updates_without_notification(stored):
     db, _, _ = stored
     before = rows(stored)
@@ -383,7 +398,7 @@ def test_any_other_seat_owning_new_id_blocks_repair(stored, status):
 
 @pytest.mark.parametrize("change", [
     "delete_account", "delete_seat", "account_tombstone", "seat_tombstone",
-    "kicked", "pending_oauth", "running", "queued", "retry_wait", "third_mapping", "already_new",
+    "kicked", "pending_oauth", "running", "queued", "retry_wait", "third_mapping",
 ])
 def test_repair_refuses_deleted_inactive_running_or_conflicting_rows(stored, change):
     db, aid, cid = stored

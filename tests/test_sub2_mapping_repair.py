@@ -48,6 +48,16 @@ def test_verified_repair_changes_only_mapping_and_audits_backup(stale):
     assert run(stale)["skipped"] == 1
 
 
+def test_current_primary_mapping_allows_stale_seat_repair(stale):
+    stale.db.update_fields(stale.aid, sub2_account_id="101")
+    result = run(stale)
+    assert result["succeeded"] == 1 and result["failed"] == result["skipped"] == 0
+    assert mapping(stale) == "101"
+    assert stale.db.get_account(stale.aid)["sub2_account_id"] == "101"
+    audit = stale.db.list_sub2_mapping_audit(stale.healer._source(), result["mapping_run_id"])[0]
+    assert audit["account_old_remote_id"] == "101" and audit["account_changed"] == 0
+
+
 def test_preview_requires_sync_and_exposes_exact_binding(stale):
     assert not stale.healer.snapshot()["mapping_ready"]
     stale.healer.start("sync", background=False)
