@@ -797,6 +797,42 @@ test("missing loading and running jobs block row selection, select-all and push 
   assert.match(h.get("#healerSelection").textContent, /已选 0 条/);
 });
 
+test("mapping view selects only backend-approved rows and posts the exact repair scope", async () => {
+  const h = harness();
+  const rows = [
+    record("101", { bound_remote_id: "99", can_repair_mapping: true, mapping_message: "旧 ID 已消失，可核验" }),
+    record("102", { bound_remote_id: "98", can_repair_mapping: false, mapping_message: "未确认当前空间成员，跳过" }),
+  ];
+  await h.open(rows);
+  await h.fire("#btnHealerMappingView");
+  assert.equal(h.get("#btnHealerMappingView").classList.contains("active"), true);
+  assert.equal(h.get('[data-healer-id="101"]').disabled, false);
+  assert.equal(h.get('[data-healer-id="102"]').disabled, true);
+  assert.equal(h.get("#btnHealerRepair").hidden, false);
+  await h.fire('[data-healer-id="101"]', "change", { checked: true });
+  const action = h.fire("#btnHealerRepair");
+  const request = h.requests("/api/sub2/healer/repair-mappings")[0];
+  assert.ok(request);
+  assert.deepEqual(JSON.parse(request.init.body), { remote_ids: ["101"] });
+  const running = status({ active: true, phase: "repairing_mappings", total: 1, mapping_run_id: "run-1" });
+  h.respond(request.url, { ok: true, started: true, healer: running });
+  await action;
+  assert.match(h.get("#healerProgress").textContent, /审计批次 run-1/);
+  assert.equal(h.requests("/api/sub2/healer/run").length, 0);
+});
+
+test("identity mismatch stays out of ordinary healing and mapping requires explicit approval", async () => {
+  const h = harness();
+  await h.open([record("201", { state: "identity_mismatch", can_heal: true, can_repair_mapping: false,
+    mapping_message: "同邮箱多空间，跳过" })]);
+  assert.equal(h.get('[data-healer-id="201"]').disabled, true);
+  assert.equal(h.get("#btnHealerRun").disabled, true);
+  await h.fire("#btnHealerMappingView");
+  assert.equal(h.get("#btnHealerRepair").disabled, true);
+  await h.fire("#btnHealerRepair");
+  assert.equal(h.requests("/api/sub2/healer/repair-mappings").length, 0);
+});
+
 test("missing readiness loss and GET failures invalidate stale choices and show the backend reason safely", async () => {
   const h = harness();
   const rows = [missingRecord("cred-a")];

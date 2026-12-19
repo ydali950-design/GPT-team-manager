@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>GPT Team Manager · 全员 Owner 工作空间池 · Codex 凭证矩阵与额度工作台</title>
-  <link rel="stylesheet" href="/static/app.css?v=sub2_healer_missing1">
+  <link rel="stylesheet" href="/static/app.css?v=sub2_healer_mapping1">
 </head>
 <body>
   <header class="topbar">
@@ -365,6 +365,7 @@
         <div class="view-switch healer-view-switch" role="group" aria-label="Sub2 账号视图">
           <button id="btnHealerRemoteView" class="pill filter active" type="button" aria-pressed="true">远端诊断</button>
           <button id="btnHealerMissingView" class="pill filter" type="button" aria-pressed="false">本地未推送</button>
+          <button id="btnHealerMappingView" class="pill filter" type="button" aria-pressed="false">映射冲突</button>
         </div>
         <div class="healer-filters" role="search" aria-label="筛选 Sub2 自愈账号">
           <label id="healerFilterField" for="healerFilter">状态<select id="healerFilter" class="filter-select"><option value="all">全部状态</option></select></label>
@@ -377,6 +378,7 @@
           <button id="btnHealerSync" class="btn sm cyan" type="button" disabled>同步诊断</button>
           <button id="btnHealerRun" class="btn sm primary" type="button" disabled>自愈已选</button>
           <button id="btnHealerPushMissing" class="btn sm primary" type="button" disabled hidden>推送已选缺失</button>
+          <button id="btnHealerRepair" class="btn sm cyan" type="button" disabled hidden>校验并修复映射</button>
           <button id="btnHealerStop" class="btn sm danger" type="button" disabled>停止任务</button>
           <button id="btnHealerRefresh" class="btn sm" type="button">刷新列表</button>
           <span id="healerSelection" class="muted-note" role="status">显示 0 / 总 0 条 · 当前可自愈 0 条 · 已选 0 条</span>
@@ -877,6 +879,6 @@
 
   <div id="toast" class="toast" hidden></div>
   <script src="/static/api.js?v=20261215_sync1"></script>
-  <script src="/static/app.js?v=sub2_healer_missing1"></script>
+  <script src="/static/app.js?v=sub2_healer_mapping1"></script>
 </body>
 </html>

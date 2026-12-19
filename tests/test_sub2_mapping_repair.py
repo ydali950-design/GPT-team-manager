@@ -1,6 +1,5 @@
 """Selected mapping repairs verify live membership without rotating any credentials."""
 import json
-import sqlite3
 from copy import deepcopy
 from unittest.mock import Mock
 
@@ -42,8 +41,8 @@ def test_verified_repair_changes_only_mapping_and_audits_backup(stale):
     audit = stale.db.list_sub2_mapping_audit(stale.healer._source(), result["mapping_run_id"])
     assert len(audit) == 1 and audit[0]["id"] == result["mapping_results"][0]["audit_id"]
     folder = stale.settings.log_dir / "sub2-mapping-repair" / result["mapping_run_id"]
-    with sqlite3.connect(folder / "before.sqlite3") as backup:
-        assert backup.execute("SELECT sub2_account_id FROM seat_credentials WHERE id=?", (stale.cid,)).fetchone()[0] == "99"
+    backup = json.loads((folder / "before.json").read_text(encoding="utf-8"))
+    assert backup["rows"][0]["seat"]["sub2_account_id"] == "99"
     assert json.loads((folder / "results.json").read_text(encoding="utf-8"))["results"] == result["mapping_results"]
     assert all(secret not in str(stale.healer.snapshot()) + str(audit) for secret in ("old-rt", "old-at", "private-password"))
     assert run(stale)["skipped"] == 1
@@ -65,6 +64,13 @@ def test_duplicate_preserves_bound_row_and_is_never_healed(stale):
     assert rows["101"]["state"] == "duplicate_remote"
     assert not rows["101"]["can_heal"] and not rows["101"]["can_repair_mapping"]
     assert rows["99"]["state"] == "needs_relogin"
+    stale.healer._membership_reader.assert_not_called()
+
+
+def test_same_email_record_without_workspace_is_not_unique(stale):
+    stale.fake.rows.append(remote("102", wid=""))
+    result = run(stale)
+    assert result["skipped"] == 1 and mapping(stale) == "99"
     stale.healer._membership_reader.assert_not_called()
 
 

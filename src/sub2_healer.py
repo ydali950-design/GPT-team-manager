@@ -7,11 +7,9 @@ from __future__ import annotations
 
 import re
 import json
-import sqlite3
 import threading
 import time
 import uuid
-from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 
@@ -347,7 +345,10 @@ class Sub2Healer:
             return "旧绑定 ID 无效，需人工核对", seat, account
         if any(r["remote_id"] == old_id for r in remote):
             return "旧绑定 ID 仍存在，需人工核对", seat, account
-        same = [r for r in remote if r["email"] == row["email"] and r["workspace_id"] == row["workspace_id"]]
+        same_email = [r for r in remote if r["email"] == row["email"]]
+        if any(not r["workspace_id"] for r in same_email):
+            return "同邮箱远端记录缺少 Workspace ID，需人工核对", seat, account
+        same = [r for r in same_email if r["workspace_id"] == row["workspace_id"]]
         if len(same) != 1:
             return _BLOCK_MESSAGES["ambiguous"], seat, account
         if account.get("status") in {"queued", "running", "retry_wait"}:
@@ -357,15 +358,24 @@ class Sub2Healer:
             return "本地账号主映射与席位映射不同，需人工核对", seat, account
         return "", seat, account
 
-    def _backup_mapping_run(self, run_id):
+    def _backup_mapping_run(self, run_id, source, selected):
         folder = self.settings.log_dir / "sub2-mapping-repair" / run_id
         folder.mkdir(parents=True, mode=0o700, exist_ok=False)
-        target = folder / "before.sqlite3"
+        target = folder / "before.json"
         target.touch(mode=0o600, exist_ok=False)
-        with closing(sqlite3.connect(self.db.db_path)) as source, closing(sqlite3.connect(target)) as backup:
-            source.backup(backup)
-            if backup.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                raise ValueError("映射修复备份校验失败，未修改映射")
+        rows = []
+        by_remote = {row["remote_id"]: row for row in self.db.list_sub2_heal_records(source)}
+        for sid in selected:
+            record = by_remote.get(sid)
+            if not record:
+                continue
+            seat = self.db.get_seat_credential(record.get("cred_id"), include_secrets=False) if record.get("cred_id") else None
+            account = self.db.get_account_by_email(record.get("email"), include_secrets=False, include_logs=False)
+            rows.append({"remote_id": sid, "seat": {key: seat.get(key) for key in
+                ("id", "email", "workspace_id", "seat_status", "sub2_account_id", "updated_at")} if seat else None,
+                "account": {key: account.get(key) for key in
+                ("id", "email", "team_account_id", "sub2_account_id", "updated_at")} if account else None})
+        target.write_text(json.dumps({"run_id": run_id, "source": source, "rows": rows}, ensure_ascii=False, indent=2), encoding="utf-8")
         return folder
 
     def _mapping_detail(self, client, sid, seat):
@@ -437,8 +447,9 @@ class Sub2Healer:
 
     def _repair_mappings(self, client, cfg, remote_ids):
         run_id = uuid.uuid4().hex
-        folder = self._backup_mapping_run(run_id)
         selected = list(dict.fromkeys(remote_ids))
+        source = cfg.api_base.strip().rstrip("/")
+        folder = self._backup_mapping_run(run_id, source, selected)
         self._set(phase="repairing_mappings", total=len(selected), mapping_run_id=run_id)
         results = []
         try:
@@ -457,7 +468,10 @@ class Sub2Healer:
             report.touch(mode=0o600, exist_ok=False)
             report.write_text(json.dumps({"run_id": run_id, "results": results}, ensure_ascii=False, indent=2), encoding="utf-8")
         if not self._cancelled(cfg):
-            self._scan(client, cfg)
+            try:
+                self._scan(client, cfg)
+            except Exception as exc:
+                self._set(last_error="映射修复已完成，但刷新诊断失败：" + self._safe(exc, cfg))
 
     def _read_remote(self, client, cfg):
         raw = client.list_accounts()
