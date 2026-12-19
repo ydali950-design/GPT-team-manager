@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>GPT Team Manager · 全员 Owner 工作空间池 · Codex 凭证矩阵与额度工作台</title>
-  <link rel="stylesheet" href="/static/app.css?v=20261213_19">
+  <link rel="stylesheet" href="/static/app.css?v=sub2_healer1">
 </head>
 <body>
   <header class="topbar">
@@ -18,6 +18,7 @@
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="workbench">全员账号池</button>
       <button class="tab" data-tab="mothers">工作空间池 <span id="tabMotherCnt" class="nav-cnt">0</span></button>
+      <button class="tab" data-tab="healer">Sub2 自愈</button>
       <button class="tab" data-tab="settings">自动引擎与配置</button>
     </nav>
     <div class="topbar-right">
@@ -348,7 +349,46 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 3: SETTINGS ==================== -->
+    <section id="tab-healer" class="tab-panel" aria-label="Sub2 自愈">
+      <div class="card healer-card">
+        <div class="healer-head">
+          <div><h2>Sub2 自愈</h2><p class="muted-note">同步远端诊断后勾选异常账号。正常账号不自愈；同邮箱多空间，跳过自愈；远端停用状态保持不变。</p></div>
+          <span id="healerStatus" class="pill muted" role="status">正在读取状态</span>
+        </div>
+        <form id="healerConfigForm" class="healer-config">
+          <label class="inline-check"><input id="healerEnabled" type="checkbox" disabled> 自动巡检并自愈</label>
+          <label class="healer-field" for="healerInterval">间隔（秒）<input id="healerInterval" type="number" min="60" max="3600" step="1" value="300" required disabled></label>
+          <label class="healer-field" for="healerConcurrency">并发<input id="healerConcurrency" type="number" min="1" max="8" step="1" value="3" required disabled></label>
+          <button id="btnHealerSave" class="btn sm" type="submit" disabled>保存巡检配置</button>
+          <span id="healerConfigHint" class="muted-note">自动巡检默认关闭，保存后生效</span>
+        </form>
+        <div class="healer-toolbar">
+          <button id="btnHealerSync" class="btn sm cyan" type="button" disabled>同步诊断</button>
+          <button id="btnHealerRun" class="btn sm primary" type="button" disabled>自愈已选</button>
+          <button id="btnHealerStop" class="btn sm danger" type="button" disabled>停止任务</button>
+          <button id="btnHealerRefresh" class="btn sm" type="button">刷新列表</button>
+          <span id="healerSelection" class="muted-note">共 0 条 · 可自愈 0 条 · 已选 0 条</span>
+          <button id="btnHealerClear" class="btn sm ghost" type="button" disabled>清空选择</button>
+        </div>
+        <p id="healerProgress" class="muted-note" role="status"></p>
+        <p id="healerNotice" class="muted-note" role="status" hidden></p>
+        <div id="healerError" class="alert-err" role="alert" hidden></div>
+      </div>
+      <div class="card table-card">
+        <div class="table-meta-bar healer-counts"><span id="healerCounts">尚未读取诊断记录</span><span class="muted-note">仅处理勾选项；待回写 / 待验证可在冷却结束后继续</span></div>
+        <div class="table-wrap">
+          <table class="data-table compact healer-table">
+            <thead><tr>
+              <th><input id="healerSelectAll" type="checkbox" aria-label="全选可自愈账号" disabled></th>
+              <th>邮箱 / 远端 ID</th><th>工作空间</th><th>状态 / 原因</th><th>调度 / 冷却</th><th>上次自愈</th>
+            </tr></thead>
+            <tbody id="healerTbody"><tr><td colspan="6" class="empty-cell">打开面板后读取诊断记录</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SETTINGS ==================== -->
     <section id="tab-settings" class="tab-panel">
       <!-- Auto-Manager Panel -->
       <div class="card settings-card" style="margin-bottom:14px">
@@ -816,6 +856,6 @@
 
   <div id="toast" class="toast" hidden></div>
   <script src="/static/api.js?v=20261215_sync1"></script>
-  <script src="/static/app.js?v=workbench_options1"></script>
+  <script src="/static/app.js?v=sub2_healer1"></script>
 </body>
 </html>

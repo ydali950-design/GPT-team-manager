@@ -444,3 +444,30 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   .stage-flow, .stats-grid { grid-template-columns: repeat(2, 1fr); }
   .settings-grid, .reveal-grid, .export-controls { grid-template-columns: 1fr; }
 }
+
+/* Sub2 healing uses the existing compact table and status palette. */
+.healer-head, .healer-toolbar, .healer-config { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.healer-head { justify-content: space-between; }
+.healer-head h2 { margin: 0; font-size: 16px; }
+.healer-head p { margin: 6px 0 12px; line-height: 1.6; }
+.healer-config { padding: 12px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+.healer-field { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.healer-field input { width: 82px; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg); color: var(--text); }
+.healer-field input:focus-visible, #tab-healer button:focus-visible, #tab-healer input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.healer-counts { flex-wrap: wrap; gap: 8px; line-height: 1.6; }
+.healer-table { min-width: 880px; }
+.healer-table th:first-child { width: 36px; }
+.healer-table td { max-width: 320px; }
+.healer-table .pill { white-space: normal; }
+.healer-workspace, .healer-reason, #healerError { overflow-wrap: anywhere; }
+.healer-workspace { max-width: 180px !important; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+.healer-reason { margin-top: 5px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+#healerProgress { line-height: 1.7; }
+@media (max-width: 640px) {
+  .tabs { max-width: 100%; overflow-x: auto; }
+  .healer-card { padding: 12px; }
+  .healer-head { align-items: flex-start; }
+  .healer-config { gap: 12px; }
+  .healer-config > .inline-check, #healerConfigHint, #healerSelection { flex-basis: 100%; }
+  .healer-toolbar { gap: 8px; }
+}

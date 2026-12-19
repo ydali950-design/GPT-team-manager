@@ -43,6 +43,19 @@
     mothersSyncing: false,
     motherSyncRequest: null,
     motherKicking: false,
+    sub2Healer: null,
+    healerRecords: [],
+    healerCounts: {},
+    healerSelectedIds: new Set(),
+    healerLoaded: false,
+    healerLoading: false,
+    healerNeedsRefresh: true,
+    healerRevision: 0,
+    healerAction: "",
+    healerConfigDirty: false,
+    healerError: "",
+    healerNotice: "",
+    healerCooldownTimer: null,
   };
 
   const { esc, showToast, copyText, api, uiConfirm, uiPrompt } = window.TeamUI;
@@ -963,11 +976,219 @@
     }
   }
 
+  const healerStates = new Map([
+    ["healthy", "正常，无需自愈"], ["needs_relogin", "登录失效"],
+    ["pending_apply", "待回写，可继续"], ["pending_verification", "待验证，可继续"],
+    ["multi_workspace", "同邮箱多空间，跳过自愈"], ["missing_local", "缺少本地账号或席位"],
+    ["locally_deleted", "本地已删除或踢出"], ["identity_mismatch", "身份不一致"],
+    ["ambiguous", "重复身份，需人工核对"], ["missing_material", "缺少本地材料"],
+    ["remote_deleted", "远端已删除"], ["deactivated", "账号已封禁或注销"],
+    ["rate_limited", "限流，跳过自愈"], ["error", "异常，需人工核对"],
+  ]);
+  const healerRepairStates = new Set(["needs_relogin", "pending_apply", "pending_verification"]);
+
+  function healerVisible() {
+    return state.activeTab === "healer" && !document.hidden;
+  }
+
+  function healerSelectableRecords() {
+    const blockedEmails = new Set(state.healerRecords.filter((r) => r.state === "multi_workspace").map((r) => r.email));
+    return state.healerRecords.filter((r) => typeof r.remote_id === "string" && /^[1-9][0-9]*$/.test(r.remote_id)
+      && r.can_heal === true && healerRepairStates.has(r.state) && !blockedEmails.has(r.email)
+      && Number.isFinite(r.next_attempt_at) && r.next_attempt_at <= Date.now() / 1000);
+  }
+
+  function updateHealerStatus(status) {
+    if (!status || JSON.stringify(status) === JSON.stringify(state.sub2Healer)) return;
+    state.sub2Healer = status;
+    state.healerRevision++;
+    state.healerNeedsRefresh = true;
+  }
+
+  function renderSub2Healer() {
+    clearTimeout(state.healerCooldownTimer);
+    state.healerCooldownTimer = null;
+    if (!healerVisible()) return;
+    const h = state.sub2Healer;
+    const busy = Boolean(state.healerAction || h?.active);
+    const selectable = new Set(healerSelectableRecords().map((r) => r.remote_id));
+    for (const id of state.healerSelectedIds) {
+      if (!selectable.has(id)) state.healerSelectedIds.delete(id);
+    }
+    const phases = { idle: "空闲", syncing: "同步诊断中", healing: "自愈中", stopping: "正在停止", stopped: "已停止" };
+    setProperty($("#healerStatus"), "textContent", h
+      ? `${phases[h.phase] || h.phase} · 自动巡检${h.enabled ? "已开启" : "已关闭"}` : "正在读取状态");
+    setProperty($("#healerStatus"), "className", `pill ${h?.active ? "warn" : "muted"}`);
+    setProperty($("#healerProgress"), "textContent", h
+      ? `进度 ${h.processed}/${h.total} · 成功 ${h.succeeded} · 失败 ${h.failed} · 跳过 ${h.skipped} · 上次运行 ${fmtTs(h.last_run_at)}` : "");
+    const error = [state.healerError, h?.last_error].filter(Boolean).join("；");
+    setProperty($("#healerError"), "textContent", error);
+    setProperty($("#healerError"), "hidden", !error);
+    setProperty($("#healerNotice"), "textContent", state.healerLoading ? "正在刷新诊断记录…" : state.healerNotice);
+    setProperty($("#healerNotice"), "hidden", !state.healerLoading && !state.healerNotice);
+    if (h && !state.healerConfigDirty && state.healerAction !== "config") {
+      setProperty($("#healerEnabled"), "checked", h.enabled === true);
+      setProperty($("#healerInterval"), "value", String(h.interval_seconds));
+      setProperty($("#healerConcurrency"), "value", String(h.concurrency));
+    }
+    for (const id of ["healerEnabled", "healerInterval", "healerConcurrency"]) {
+      setProperty($(`#${id}`), "disabled", !h || state.healerAction === "config");
+    }
+    setProperty($("#healerConfigHint"), "textContent", state.healerConfigDirty ? "配置未保存" : "自动巡检默认关闭，保存后生效");
+    setProperty($("#btnHealerSave"), "disabled", !h || !state.healerConfigDirty || Boolean(state.healerAction));
+    setProperty($("#btnHealerSave"), "textContent", state.healerAction === "config" ? "保存中…" : "保存巡检配置");
+    setProperty($("#btnHealerRefresh"), "disabled", state.healerLoading || Boolean(state.healerAction));
+    setProperty($("#btnHealerSync"), "disabled", !h || busy || state.healerLoading);
+    setProperty($("#btnHealerSync"), "textContent", state.healerAction === "sync" ? "提交中…" : "同步诊断");
+    setProperty($("#btnHealerRun"), "disabled", !h || busy || state.healerLoading || !state.healerSelectedIds.size);
+    setProperty($("#btnHealerRun"), "textContent", state.healerAction === "heal" ? "提交中…" : "自愈已选");
+    setProperty($("#btnHealerStop"), "disabled", !h?.active || Boolean(state.healerAction) || h.phase === "stopping");
+    setProperty($("#btnHealerClear"), "disabled", !state.healerSelectedIds.size || Boolean(state.healerAction));
+    setProperty($("#healerSelection"), "textContent", `共 ${state.healerRecords.length} 条 · 可自愈 ${selectable.size} 条 · 已选 ${state.healerSelectedIds.size} 条`);
+    setProperty($("#healerSelectAll"), "checked", selectable.size > 0 && state.healerSelectedIds.size === selectable.size);
+    setProperty($("#healerSelectAll"), "indeterminate", state.healerSelectedIds.size > 0 && state.healerSelectedIds.size < selectable.size);
+    setProperty($("#healerSelectAll"), "disabled", busy || state.healerLoading || !selectable.size);
+    setProperty($("#healerCounts"), "textContent", Object.entries(state.healerCounts)
+      .map(([key, count]) => `${healerStates.get(key) || key} ${count}`).join(" · "));
+    const now = Date.now() / 1000;
+    renderKeyedHtml($("#healerTbody"), state.healerRecords.map((r) => {
+      const allowed = selectable.has(r.remote_id);
+      const cooldown = r.next_attempt_at > now ? `冷却至 ${fmtTs(r.next_attempt_at * 1000)}` : "无冷却";
+      const reason = r.state === "multi_workspace" ? "同邮箱多空间，跳过自愈" : r.message || "—";
+      return [r.remote_id, `<tr>
+        <td><input type="checkbox" data-healer-id="${esc(r.remote_id)}" aria-label="选择远端账号 ${esc(r.remote_id)}" ${state.healerSelectedIds.has(r.remote_id) ? "checked" : ""} ${!allowed || busy || state.healerLoading ? "disabled" : ""}></td>
+        <td><div class="email-text">${esc(r.email || "未提供邮箱")}</div><div class="muted-note">远端 ID ${esc(r.remote_id)}</div></td>
+        <td class="healer-workspace">${esc(r.workspace_id || "—")}</td>
+        <td><span class="pill ${r.state === "healthy" ? "ok" : allowed ? "warn" : "muted"}">${esc(healerStates.get(r.state) || r.state)}</span><div class="healer-reason">${esc(reason)}</div></td>
+        <td><div>${r.schedulable ? "可调度" : "已停用 · 保持停用"}</div><div class="muted-note">${esc(cooldown)}</div></td>
+        <td class="muted-note">${esc(fmtTs(r.last_healed_at))}</td>
+      </tr>`];
+    }), `<tr><td colspan="6" class="empty-cell">${state.healerLoading ? "正在读取诊断记录…" : state.healerLoaded ? "暂无诊断记录，请先点击「同步诊断」" : "尚未读取诊断记录，可点击「刷新列表」重试"}</td></tr>`);
+    const deadlines = state.healerRecords.filter((r) => healerRepairStates.has(r.state) && r.next_attempt_at > now).map((r) => r.next_attempt_at);
+    if (deadlines.length) {
+      state.healerCooldownTimer = setTimeout(() => refreshSub2Healer(true),
+        Math.min(2147483647, Math.max(1000, (Math.min(...deadlines) - now) * 1000)));
+    }
+  }
+
+  async function refreshSub2Healer(force = false) {
+    if (force) {
+      state.healerRevision++;
+      state.healerNeedsRefresh = true;
+    }
+    if (!healerVisible() || state.healerLoading || state.healerAction || !state.healerNeedsRefresh) return;
+    state.healerLoading = true;
+    state.healerNeedsRefresh = false;
+    const revision = state.healerRevision;
+    renderSub2Healer();
+    try {
+      const data = await api("/api/sub2/healer");
+      // A newer SSE state or mutation wins over an older snapshot in flight.
+      if (revision !== state.healerRevision) return;
+      state.sub2Healer = data.healer;
+      state.healerRecords = data.records;
+      state.healerCounts = data.counts;
+      state.healerLoaded = true;
+    } catch (err) {
+      state.healerError = `诊断记录刷新失败：${err.message}`;
+    } finally {
+      state.healerLoading = false;
+      renderSub2Healer();
+      if (state.healerNeedsRefresh) refreshSub2Healer();
+    }
+  }
+
+  async function submitHealerAction(action, body) {
+    if (state.healerAction) return;
+    if (["sync", "heal"].includes(action) && (state.sub2Healer?.active || state.healerLoading)) return;
+    if (action === "heal") {
+      const ids = healerSelectableRecords().filter((r) => state.healerSelectedIds.has(r.remote_id)).map((r) => r.remote_id);
+      if (!ids.length) {
+        state.healerError = "请先勾选可自愈账号，空选择不会执行全量自愈";
+        renderSub2Healer();
+        return;
+      }
+      body = { mode: "heal", remote_ids: ids };
+    }
+    state.healerAction = action;
+    state.healerRevision++;
+    const revision = state.healerRevision;
+    state.healerError = "";
+    state.healerNotice = "";
+    renderSub2Healer();
+    try {
+      const endpoint = action === "heal" || action === "sync" ? "run" : action;
+      const data = await api(`/api/sub2/healer/${endpoint}`, { method: "POST", body });
+      if (revision === state.healerRevision) updateHealerStatus(data.healer);
+      if (action === "heal") state.healerSelectedIds.clear();
+      if (action === "config") state.healerConfigDirty = false;
+      state.healerNotice = action === "config" ? "巡检配置已保存" : action === "stop"
+        ? "已请求停止；开启自动巡检时，后续仍会按间隔运行" : action === "sync" ? "同步诊断已启动" : "已选账号自愈已启动";
+    } catch (err) {
+      state.healerError = `${err.status === 409 ? "任务忙，请稍后重试：" : "操作失败："}${err.message}`;
+    } finally {
+      state.healerAction = "";
+      renderSub2Healer();
+      refreshSub2Healer(true);
+    }
+  }
+
+  function bindHealerEvents() {
+    $("#btnHealerRefresh")?.addEventListener("click", () => {
+      state.healerError = "";
+      return refreshSub2Healer(true);
+    });
+    $("#btnHealerSync")?.addEventListener("click", () => submitHealerAction("sync", { mode: "sync" }));
+    $("#btnHealerRun")?.addEventListener("click", () => submitHealerAction("heal"));
+    $("#btnHealerStop")?.addEventListener("click", () => submitHealerAction("stop", {}));
+    $("#btnHealerClear")?.addEventListener("click", () => {
+      state.healerSelectedIds.clear();
+      renderSub2Healer();
+    });
+    $("#healerTbody")?.addEventListener("change", (e) => {
+      const input = e.target.closest("[data-healer-id]");
+      if (!input || input.disabled) return;
+      const id = input.getAttribute("data-healer-id");
+      if (!healerSelectableRecords().some((r) => r.remote_id === id)) return;
+      if (input.checked) state.healerSelectedIds.add(id); else state.healerSelectedIds.delete(id);
+      renderSub2Healer();
+    });
+    $("#healerSelectAll")?.addEventListener("change", (e) => {
+      if (e.target.disabled) return;
+      state.healerSelectedIds = new Set(e.target.checked ? healerSelectableRecords().map((r) => r.remote_id) : []);
+      renderSub2Healer();
+    });
+    for (const id of ["healerEnabled", "healerInterval", "healerConcurrency"]) {
+      for (const event of ["input", "change"]) $(`#${id}`)?.addEventListener(event, () => {
+        state.healerConfigDirty = true;
+        renderSub2Healer();
+      });
+    }
+    $("#healerConfigForm")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const interval_seconds = Number($("#healerInterval").value);
+      const concurrency = Number($("#healerConcurrency").value);
+      if (!Number.isInteger(interval_seconds) || interval_seconds < 60 || interval_seconds > 3600
+        || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 8) {
+        state.healerError = "巡检间隔须为 60–3600 秒整数，并发须为 1–8 整数";
+        renderSub2Healer();
+        return;
+      }
+      return submitHealerAction("config", { enabled: $("#healerEnabled").checked, interval_seconds, concurrency });
+    });
+    document.addEventListener("visibilitychange", () => {
+      renderSub2Healer();
+      if (healerVisible()) refreshSub2Healer(true);
+    });
+  }
+
   function renderVisibleState() {
     // These renderers keep topbar badges current, but skip hidden panel bodies.
     renderMotherList();
     renderAutoManage();
     renderProxies();
+    renderSub2Healer();
+    refreshSub2Healer();
     if (state.activeTab === "workbench") {
       renderMothers();
       renderStats();
@@ -978,6 +1199,7 @@
   let _rafRenderId = 0;
   function applyStatePayload(data) {
     if (!data) return;
+    updateHealerStatus(data.sub2_healer);
     state.mothers = data.mothers || [];
     if (Array.isArray(data.workspaces)) state.workspaces = data.workspaces;
     if (data.workspace_stats) state.workspaceStats = data.workspace_stats;
@@ -1380,9 +1602,11 @@
   }
 
   function bindEvents() {
+    bindHealerEvents();
     // Tabs
     function switchTab(target) {
       state.activeTab = target;
+      if (target === "healer") state.healerNeedsRefresh = true;
       $$(".tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-tab") === target));
       $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${target}`));
       renderVisibleState();
