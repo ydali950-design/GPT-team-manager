@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, urlparse
@@ -102,6 +104,57 @@ def safe_sub2_error(error: Any, *, secrets: Sequence[str] = ()) -> str:
     return text[:500]
 
 
+def _sub2_future_timestamp(value: Any, now: float) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        stamp = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.timestamp() > now
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
+def classify_sub2_account(raw: dict[str, Any], *, now: datetime | float | None = None) -> dict[str, Any]:
+    """Classify documented account fields without treating ambiguous errors as auth failures."""
+    creds = raw.get("credentials") if isinstance(raw.get("credentials"), dict) else {}
+    secrets = [creds.get(key) for key in ("access_token", "refresh_token", "id_token")]
+    error = " | ".join(
+        str(raw.get(key) or "").strip() for key in ("error_message", "temp_unschedulable_reason")
+        if raw.get(key)
+    )
+    low = error.lower()
+    if isinstance(now, datetime):
+        now = (now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)).timestamp()
+    current = time.time() if now is None else float(now)
+    if any(marker in low for marker in (
+        "account_deactivated", "account_deleted", "account_banned", "account_suspended", "banned",
+    )):
+        health = "deactivated"
+    elif (re.search(r"\b429\b", low) or any(marker in low for marker in (
+        "rate limit", "rate_limit", "usage limit", "usage_limit", "too many requests", "overload",
+    )) or any(_sub2_future_timestamp(raw.get(key), current) for key in ("rate_limit_reset_at", "overload_until"))):
+        health = "rate_limited"
+    elif re.search(r"\b401\b", low) or any(marker in low for marker in (
+        "unauthorized", "unauthenticated", "invalid_grant", "token_expired", "token expired",
+        "invalid_token", "token revoked", "token has been revoked", "authentication failed",
+    )):
+        health = "needs_relogin"
+    elif error or raw.get("status", "active") != "active":
+        health = "error"
+    else:
+        health = "healthy"
+    return {
+        "remote_id": str(raw.get("id") or "").strip(),
+        "email": str(creds.get("email") or "").strip(),
+        "workspace_id": str(creds.get("chatgpt_account_id") or creds.get("account_id") or "").strip(),
+        "health": health,
+        "error": safe_sub2_error(error, secrets=secrets),
+        "schedulable": bool(raw.get("schedulable", True)),
+    }
+
+
 class Sub2ApiClient:
     """Client for Sub2API OpenAI OAuth creation, in-place credential overwrite, groups, & testing."""
 
@@ -182,6 +235,7 @@ class Sub2ApiClient:
         body: dict[str, Any] | None = None,
         *,
         accept: str = "application/json",
+        timeout_override: float | None = None,
     ) -> tuple[int, str, dict[str, Any]]:
         base = self._base()
         norm_path = "/" + str(path or "").lstrip("/")
@@ -209,7 +263,7 @@ class Sub2ApiClient:
                 resp = sess.request(
                     method.upper(), url, headers=headers,
                     data=None if body is None else json.dumps(body, ensure_ascii=False),
-                    timeout=float(self.cfg.timeout or 20.0),
+                    timeout=float(self.cfg.timeout or 20.0) if timeout_override is None else float(timeout_override),
                 )
             except Exception as exc:
                 # A timed-out create may have succeeded. Do not replay it here.
@@ -309,6 +363,19 @@ class Sub2ApiClient:
                 return str(it.get("id") or "").strip()
         return ""
 
+    def get_account(self, remote_id: str | int) -> dict[str, Any]:
+        aid = str(remote_id or "").strip()
+        if not aid:
+            raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
+        payload = self._request_json("GET", f"/api/v1/admin/accounts/{aid}")
+        data = payload.get("data", payload)
+        if (not isinstance(data, dict) or type(data.get("id")) not in (str, int)
+                or str(data["id"]) != aid or not isinstance(data.get("credentials"), dict)
+                or data.get("platform") != "openai" or data.get("type") != "oauth"
+                or ("code" in payload and (type(payload["code"]) is not int or payload["code"] != 0))):
+            raise ProtocolError("Sub2API 账号详情响应无效", code="sub2_invalid_account", retryable=False)
+        return data
+
     def push_oauth_result(
         self, oauth_res: CodexOAuthResult, *, existing_account_id: str = "", name: str = "", extra_notes: str = "",
     ) -> dict[str, Any]:
@@ -358,7 +425,9 @@ class Sub2ApiClient:
             return {}
         return self._request_json("PUT", f"/api/v1/admin/accounts/{aid}", {"group_ids": gids})
 
-    def apply_oauth_credentials(self, sub2_account_id: str | int, oauth_res: CodexOAuthResult) -> dict[str, Any]:
+    def apply_oauth_credentials(
+        self, sub2_account_id: str | int, oauth_res: CodexOAuthResult, *, sync_groups: bool = True,
+    ) -> dict[str, Any]:
         aid = str(sub2_account_id or "").strip()
         if not aid:
             raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
@@ -367,12 +436,68 @@ class Sub2ApiClient:
             f"/api/v1/admin/accounts/{aid}/apply-oauth-credentials",
             build_apply_oauth_payload(oauth_res),
         )
-        if self.cfg.group_ids:
+        if sync_groups and self.cfg.group_ids:
             try:
                 self.update_account_groups(aid, self.cfg.group_ids)
             except Exception:
                 pass
         return res
+
+    def test_account(self, remote_id: str | int) -> dict[str, Any]:
+        aid = str(remote_id or "").strip()
+        if not aid:
+            raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
+        _, raw_text, _ = self._request_raw(
+            "POST", f"/api/v1/admin/accounts/{aid}/test", {},
+            accept="text/event-stream, application/json",
+            timeout_override=max(60.0, float(self.cfg.timeout or 20.0)),
+        )
+        completed = False
+        malformed = False
+        failure = ""
+        data_lines: list[str] = []
+
+        def event_object(pairs):
+            event = {}
+            for key, value in pairs:
+                if key in event:
+                    raise ValueError("Duplicate event field")
+                event[key] = value
+            return event
+
+        def invalid_constant(value):
+            raise ValueError("Invalid JSON constant")
+
+        for line in raw_text.splitlines():
+            if line.startswith("data:"):
+                data_lines.append(line[5:].lstrip(" "))
+            elif not line and data_lines:
+                chunk = "\n".join(data_lines)
+                data_lines = []
+                try:
+                    event = json.loads(chunk, object_pairs_hook=event_object, parse_constant=invalid_constant)
+                except (TypeError, ValueError):
+                    malformed = True
+                    continue
+                if not isinstance(event, dict) or not isinstance(event.get("type"), str) or not event["type"]:
+                    malformed = True
+                    continue
+                if event.get("type") == "error" or (
+                    event.get("type") == "test_complete" and event.get("success") is False
+                ):
+                    failure = failure or str(event.get("error") or event.get("message") or "Sub2API 验活失败")
+                elif event.get("type") == "test_complete":
+                    if event.get("success") is True:
+                        completed = True
+                    else:
+                        malformed = True
+        if failure:
+            message = safe_sub2_error(failure, secrets=[self.cfg.api_key])
+            health = classify_sub2_account({"status": "error", "error_message": failure})["health"]
+            return {"ok": False, "health": health, "message": message}
+        if completed and not malformed and not data_lines:
+            return {"ok": True, "health": "healthy", "message": "Sub2API 验活通过"}
+        return {"ok": None, "health": "pending_verification", "message": "Sub2API 未返回明确的验活完成结果"}
 
     def create_account_from_oauth_result(
         self,
