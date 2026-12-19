@@ -47,6 +47,8 @@
     healerRecords: [],
     healerCounts: {},
     healerSelectedIds: new Set(),
+    healerFilter: "all",
+    healerSearch: "",
     healerLoaded: false,
     healerLoading: false,
     healerNeedsRefresh: true,
@@ -998,6 +1000,17 @@
       && Number.isFinite(r.next_attempt_at) && r.next_attempt_at <= Date.now() / 1000);
   }
 
+  function healerRecordView() {
+    // Eligibility must use the complete snapshot, including hidden multi-space rows.
+    const eligible = new Set(healerSelectableRecords().map((r) => r.remote_id));
+    const query = state.healerSearch.trim().toLowerCase();
+    const records = state.healerRecords.filter((r) =>
+      (state.healerFilter === "all" || (state.healerFilter === "can_heal"
+        ? eligible.has(r.remote_id) : r.state === state.healerFilter))
+      && (!query || [r.email, r.remote_id, r.workspace_id].some((value) => String(value ?? "").toLowerCase().includes(query))));
+    return { records, selectable: new Set(records.filter((r) => eligible.has(r.remote_id)).map((r) => r.remote_id)) };
+  }
+
   function updateHealerStatus(status) {
     if (!status || JSON.stringify(status) === JSON.stringify(state.sub2Healer)) return;
     state.sub2Healer = status;
@@ -1011,7 +1024,7 @@
     if (!healerVisible()) return;
     const h = state.sub2Healer;
     const busy = Boolean(state.healerAction || h?.active);
-    const selectable = new Set(healerSelectableRecords().map((r) => r.remote_id));
+    const { records, selectable } = healerRecordView();
     for (const id of state.healerSelectedIds) {
       if (!selectable.has(id)) state.healerSelectedIds.delete(id);
     }
@@ -1044,14 +1057,15 @@
     setProperty($("#btnHealerRun"), "textContent", state.healerAction === "heal" ? "提交中…" : "自愈已选");
     setProperty($("#btnHealerStop"), "disabled", !h?.active || Boolean(state.healerAction) || h.phase === "stopping");
     setProperty($("#btnHealerClear"), "disabled", !state.healerSelectedIds.size || Boolean(state.healerAction));
-    setProperty($("#healerSelection"), "textContent", `共 ${state.healerRecords.length} 条 · 可自愈 ${selectable.size} 条 · 已选 ${state.healerSelectedIds.size} 条`);
+    setProperty($("#healerSelection"), "textContent", `显示 ${records.length} / 总 ${state.healerRecords.length} 条 · 当前可自愈 ${selectable.size} 条 · 已选 ${state.healerSelectedIds.size} 条`);
+    setProperty($("#btnHealerResetFilters"), "disabled", state.healerFilter === "all" && !state.healerSearch);
     setProperty($("#healerSelectAll"), "checked", selectable.size > 0 && state.healerSelectedIds.size === selectable.size);
     setProperty($("#healerSelectAll"), "indeterminate", state.healerSelectedIds.size > 0 && state.healerSelectedIds.size < selectable.size);
     setProperty($("#healerSelectAll"), "disabled", busy || state.healerLoading || !selectable.size);
     setProperty($("#healerCounts"), "textContent", Object.entries(state.healerCounts)
       .map(([key, count]) => `${healerStates.get(key) || key} ${count}`).join(" · "));
     const now = Date.now() / 1000;
-    renderKeyedHtml($("#healerTbody"), state.healerRecords.map((r) => {
+    renderKeyedHtml($("#healerTbody"), records.map((r) => {
       const allowed = selectable.has(r.remote_id);
       const cooldown = r.next_attempt_at > now ? `冷却至 ${fmtTs(r.next_attempt_at * 1000)}` : "无冷却";
       const reason = r.state === "multi_workspace" ? "同邮箱多空间，跳过自愈" : r.message || "—";
@@ -1063,7 +1077,9 @@
         <td><div>${r.schedulable ? "可调度" : "已停用 · 保持停用"}</div><div class="muted-note">${esc(cooldown)}</div></td>
         <td class="muted-note">${esc(fmtTs(r.last_healed_at))}</td>
       </tr>`];
-    }), `<tr><td colspan="6" class="empty-cell">${state.healerLoading ? "正在读取诊断记录…" : state.healerLoaded ? "暂无诊断记录，请先点击「同步诊断」" : "尚未读取诊断记录，可点击「刷新列表」重试"}</td></tr>`);
+    }), `<tr><td colspan="6" class="empty-cell">${state.healerLoading ? "正在读取诊断记录…" : state.healerRecords.length
+      ? "没有匹配的账号，请调整状态或搜索条件，或点击「清除筛选」" : state.healerLoaded
+      ? "暂无诊断记录，请先点击「同步诊断」" : "尚未读取诊断记录，可点击「刷新列表」重试"}</td></tr>`);
     const deadlines = state.healerRecords.filter((r) => healerRepairStates.has(r.state) && r.next_attempt_at > now).map((r) => r.next_attempt_at);
     if (deadlines.length) {
       state.healerCooldownTimer = setTimeout(() => refreshSub2Healer(true),
@@ -1102,7 +1118,7 @@
     if (state.healerAction) return;
     if (["sync", "heal"].includes(action) && (state.sub2Healer?.active || state.healerLoading)) return;
     if (action === "heal") {
-      const ids = healerSelectableRecords().filter((r) => state.healerSelectedIds.has(r.remote_id)).map((r) => r.remote_id);
+      const ids = [...healerRecordView().selectable].filter((id) => state.healerSelectedIds.has(id));
       if (!ids.length) {
         state.healerError = "请先勾选可自愈账号，空选择不会执行全量自愈";
         renderSub2Healer();
@@ -1134,6 +1150,23 @@
   }
 
   function bindHealerEvents() {
+    setHtml($("#healerFilter"), '<option value="all">全部状态</option><option value="can_heal">仅可自愈</option>'
+      + [...healerStates].map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join(""));
+    $("#healerFilter")?.addEventListener("change", (e) => {
+      state.healerFilter = e.target.value;
+      renderSub2Healer();
+    });
+    $("#healerSearch")?.addEventListener("input", (e) => {
+      state.healerSearch = e.target.value;
+      renderSub2Healer();
+    });
+    $("#btnHealerResetFilters")?.addEventListener("click", () => {
+      state.healerFilter = "all";
+      state.healerSearch = "";
+      setProperty($("#healerFilter"), "value", "all");
+      setProperty($("#healerSearch"), "value", "");
+      renderSub2Healer();
+    });
     $("#btnHealerRefresh")?.addEventListener("click", () => {
       state.healerError = "";
       return refreshSub2Healer(true);
@@ -1149,13 +1182,13 @@
       const input = e.target.closest("[data-healer-id]");
       if (!input || input.disabled) return;
       const id = input.getAttribute("data-healer-id");
-      if (!healerSelectableRecords().some((r) => r.remote_id === id)) return;
+      if (!healerRecordView().selectable.has(id)) return;
       if (input.checked) state.healerSelectedIds.add(id); else state.healerSelectedIds.delete(id);
       renderSub2Healer();
     });
     $("#healerSelectAll")?.addEventListener("change", (e) => {
       if (e.target.disabled) return;
-      state.healerSelectedIds = new Set(e.target.checked ? healerSelectableRecords().map((r) => r.remote_id) : []);
+      state.healerSelectedIds = e.target.checked ? healerRecordView().selectable : new Set();
       renderSub2Healer();
     });
     for (const id of ["healerEnabled", "healerInterval", "healerConcurrency"]) {

@@ -453,7 +453,14 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .healer-config { padding: 12px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); margin-bottom: 12px; }
 .healer-field { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 .healer-field input { width: 82px; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg); color: var(--text); }
-.healer-field input:focus-visible, #tab-healer button:focus-visible, #tab-healer input:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.healer-field input:focus-visible, #tab-healer button:focus-visible, #tab-healer input:focus-visible, #tab-healer select:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.healer-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.healer-filters label { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted); font-size: 12px; }
+.healer-filters select { min-width: 0; }
+.healer-search-field { flex: 1 1 240px; }
+.healer-search-field input { width: 100%; min-width: 0; }
+.healer-filters > .muted-note { flex-basis: 100%; line-height: 1.6; }
+.healer-reserved { padding-top: 10px; border-top: 1px solid var(--border); }
 .healer-counts { flex-wrap: wrap; gap: 8px; line-height: 1.6; }
 .healer-table { min-width: 880px; }
 .healer-table th:first-child { width: 36px; }
@@ -470,4 +477,6 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
   .healer-config { gap: 12px; }
   .healer-config > .inline-check, #healerConfigHint, #healerSelection { flex-basis: 100%; }
   .healer-toolbar { gap: 8px; }
+  .healer-filters label { flex-basis: 100%; }
+  .healer-filters select { flex: 1; max-width: 100%; }
 }

@@ -419,3 +419,182 @@ test("document visibility prevents background reads and resumes a single fresh s
   await h.fire(h.document, "visibilitychange");
   assert.equal(h.requests("/api/sub2/healer").length, 2);
 });
+
+const visibleHealerIds = (h) => Array.from(h.get("#healerTbody").querySelectorAll("[data-healer-id]"),
+  (input) => input.getAttribute("data-healer-id"));
+
+test("status dropdown includes every diagnosis and filters login failures without changing the snapshot", async () => {
+  const h = harness();
+  const states = ["healthy", "needs_relogin", "pending_apply", "pending_verification", "multi_workspace", "missing_local",
+    "locally_deleted", "identity_mismatch", "ambiguous", "missing_material", "remote_deleted", "deactivated", "rate_limited", "error"];
+  const rows = states.map((state, i) => record(String(i + 1), { state }));
+  await h.open(rows);
+  const options = Array.from(h.get("#healerFilter").options);
+  assert.deepEqual(options.map((option) => option.value), ["all", "can_heal", ...states]);
+  assert.equal(options[0].textContent, "全部状态");
+  assert.equal(options[1].textContent, "仅可自愈");
+  assert.equal(options.find((option) => option.value === "needs_relogin").textContent, "登录失效");
+  for (const [i, state] of states.entries()) {
+    await h.fire("#healerFilter", "change", { value: state });
+    assert.deepEqual(visibleHealerIds(h), [String(i + 1)]);
+    assert.match(h.get("#healerSelection").textContent, /显示 1 \/ 总 14 条/);
+  }
+  await h.fire("#healerFilter", "change", { value: "all" });
+  assert.deepEqual(visibleHealerIds(h), rows.map((row) => row.remote_id));
+  assert.equal(h.requests("/api/sub2/healer").length, 1, "filtering is local");
+  assert.equal(h.requests("/api/sub2/healer/run").length, 0);
+});
+
+test("search combines with status across email, exact remote ID text and workspace; reset restores all rows", async () => {
+  const h = harness();
+  const rows = [record("9007199254740993", { email: "Alpha@example.test", workspace_id: "workspace-east" }),
+    record("9007199254740992", { email: "beta@example.test", workspace_id: "workspace-west", state: "pending_apply" }),
+    record("3", { email: "Alpha2@example.test", workspace_id: "workspace-east", state: "healthy", can_heal: false })];
+  await h.open(rows);
+  await h.fire("#healerSearch", "input", { value: "  ALPHA  " });
+  assert.deepEqual(visibleHealerIds(h), [rows[0].remote_id, "3"]);
+  await h.fire("#healerFilter", "change", { value: "needs_relogin" });
+  assert.deepEqual(visibleHealerIds(h), [rows[0].remote_id]);
+  await h.fire("#healerSearch", "input", { value: "workspace-west" });
+  assert.deepEqual(visibleHealerIds(h), []);
+  assert.match(h.get("#healerTbody").textContent, /没有匹配的账号.*清除筛选/);
+  assert.match(h.get("#healerSelection").textContent, /显示 0 \/ 总 3 条 · 当前可自愈 0 条 · 已选 0 条/);
+  assert.equal(h.get("#healerSelectAll").disabled, true);
+  assert.equal(h.get("#btnHealerRun").disabled, true);
+  await h.fire("#healerFilter", "change", { value: "all" });
+  assert.deepEqual(visibleHealerIds(h), [rows[1].remote_id]);
+  await h.fire("#healerSearch", "input", { value: "9007199254740993" });
+  assert.deepEqual(visibleHealerIds(h), [rows[0].remote_id]);
+  await h.fire("#healerSearch", "input", { value: '<img src=x onerror="alert(1)">' });
+  assert.deepEqual(visibleHealerIds(h), []);
+  assert.equal(h.get("#tab-healer").querySelector("img"), null);
+  await h.fire("#btnHealerResetFilters");
+  assert.equal(h.get("#healerFilter").value, "all");
+  assert.equal(h.get("#healerSearch").value, "");
+  assert.deepEqual(visibleHealerIds(h), rows.map((row) => row.remote_id));
+  assert.equal(h.get("#btnHealerResetFilters").disabled, true);
+  assert.equal(h.requests("/api/sub2/healer").length, 1);
+});
+
+test("filter and search prune hidden selections, preserve visible selections, and never restore cleared choices", async () => {
+  const h = harness();
+  await h.open([record("1"), record("2", { state: "pending_apply" }), record("3")]);
+  await h.fire("#healerSelectAll", "change", { checked: true });
+  assert.match(h.get("#healerSelection").textContent, /已选 3 条/);
+  await h.fire("#healerFilter", "change", { value: "needs_relogin" });
+  assert.deepEqual(visibleHealerIds(h), ["1", "3"]);
+  assert.match(h.get("#healerSelection").textContent, /当前可自愈 2 条 · 已选 2 条/);
+  assert.equal(h.get("#healerSelectAll").checked, true);
+  await h.fire("#healerSearch", "input", { value: "account3@" });
+  assert.match(h.get("#healerSelection").textContent, /当前可自愈 1 条 · 已选 1 条/);
+  await h.fire("#btnHealerResetFilters");
+  assert.equal(h.get('[data-healer-id="1"]').checked, false);
+  assert.equal(h.get('[data-healer-id="2"]').checked, false);
+  assert.equal(h.get('[data-healer-id="3"]').checked, true);
+  assert.equal(h.get("#healerSelectAll").indeterminate, true);
+  await h.fire("#healerSearch", "input", { value: "no-matching-account" });
+  await h.fire("#btnHealerRun");
+  assert.equal(h.requests("/api/sub2/healer/run").length, 0);
+  await h.fire("#btnHealerResetFilters");
+  assert.match(h.get("#healerSelection").textContent, /已选 0 条/);
+});
+
+test("select all and heal only include visible eligible records, excluding cooled login failures", async () => {
+  const h = harness();
+  const rows = [record("1"), record("2", { state: "pending_verification" }),
+    record("3", { next_attempt_at: 1900000900 }), record("4", { email: "different@example.test" }),
+    record("5", { can_heal: false }), record("6", { state: "healthy" })];
+  await h.open(rows);
+  await h.fire("#healerFilter", "change", { value: "needs_relogin" });
+  await h.fire("#healerSearch", "input", { value: "account" });
+  assert.deepEqual(visibleHealerIds(h), ["1", "3", "5"]);
+  await h.fire("#healerSelectAll", "change", { checked: true });
+  assert.match(h.get("#healerSelection").textContent, /显示 3 \/ 总 6 条 · 当前可自愈 1 条 · 已选 1 条/);
+  assert.equal(h.get('[data-healer-id="3"]').checked, false);
+  assert.equal(h.get('[data-healer-id="5"]').checked, false);
+  const action = h.fire("#btnHealerRun");
+  const request = h.requests("/api/sub2/healer/run")[0];
+  assert.deepEqual(JSON.parse(request.init.body), { mode: "heal", remote_ids: ["1"] });
+  h.respond(request.url, { ok: true, healer: status() });
+  await action;
+  h.respond("/api/sub2/healer", snapshot(rows));
+  await tick();
+  assert.equal(h.get("#healerFilter").value, "needs_relogin");
+  assert.equal(h.get("#healerSearch").value, "account");
+  assert.match(h.get("#healerSelection").textContent, /已选 0 条/);
+});
+
+test("heal revalidates visibility even if selection pruning was deferred while the document was hidden", async () => {
+  const h = harness();
+  const rows = [record("1"), record("2", { state: "pending_apply" })];
+  await h.open(rows);
+  await h.fire("#healerSelectAll", "change", { checked: true });
+  h.document.hidden = true;
+  await h.fire("#healerFilter", "change", { value: "pending_apply" });
+  assert.match(h.get("#healerSelection").textContent, /已选 2 条/, "rendering and pruning have not run");
+  h.document.hidden = false;
+  const action = h.fire("#btnHealerRun");
+  const request = h.requests("/api/sub2/healer/run")[0];
+  assert.deepEqual(JSON.parse(request.init.body), { mode: "heal", remote_ids: ["2"] });
+  h.respond(request.url, { ok: true, healer: status() });
+  await action;
+  h.respond("/api/sub2/healer", snapshot(rows));
+  await tick();
+});
+
+test("hidden multi-workspace rows still block their email in status, search and only-healable views", async () => {
+  const h = harness();
+  const rows = [record("1", { email: "shared@example.test", state: "multi_workspace", workspace_id: "hidden-space" }),
+    record("2", { email: "shared@example.test", workspace_id: "visible-space" }),
+    record("3", { state: "pending_apply" }), record("4", { state: "pending_verification", schedulable: false }),
+    record("5", { next_attempt_at: 1900000900 })];
+  await h.open(rows);
+  await h.fire("#healerFilter", "change", { value: "needs_relogin" });
+  await h.fire("#healerSearch", "input", { value: "visible-space" });
+  assert.deepEqual(visibleHealerIds(h), ["2"]);
+  assert.equal(h.get('[data-healer-id="2"]').disabled, true);
+  assert.equal(h.get("#healerSelectAll").disabled, true);
+  await h.fire("#btnHealerRun");
+  assert.equal(h.requests("/api/sub2/healer/run").length, 0);
+  await h.fire("#healerFilter", "change", { value: "can_heal" });
+  assert.deepEqual(visibleHealerIds(h), []);
+  await h.fire("#healerSearch", "input", { value: "" });
+  assert.deepEqual(visibleHealerIds(h), ["3", "4"]);
+  assert.match(h.get("#healerTbody").textContent, /已停用 · 保持停用/);
+  await h.fire("#healerSelectAll", "change", { checked: true });
+  assert.match(h.get("#healerSelection").textContent, /显示 2 \/ 总 5 条 · 当前可自愈 2 条 · 已选 2 条/);
+});
+
+test("SSE snapshots, manual refresh and tab changes preserve filters while pruning newly hidden selections", async () => {
+  const h = harness();
+  const rows = [record("1", { email: "wanted@example.test" }), record("2", { state: "healthy", can_heal: false })];
+  await h.open(rows);
+  await h.fire("#healerFilter", "change", { value: "needs_relogin" });
+  await h.fire("#healerSearch", "input", { value: "wanted" });
+  await h.fire("#healerSelectAll", "change", { checked: true });
+  const changed = status({ processed: 1 });
+  h.push(changed);
+  const nextRows = [{ ...rows[0], state: "healthy", can_heal: false }, record("3", { email: "wanted3@example.test" }), rows[1]];
+  h.respond("/api/sub2/healer", snapshot(nextRows, changed));
+  await tick();
+  assert.deepEqual(visibleHealerIds(h), ["3"]);
+  assert.match(h.get("#healerSelection").textContent, /显示 1 \/ 总 3 条 · 当前可自愈 1 条 · 已选 0 条/);
+  assert.equal(h.get("#healerFilter").value, "needs_relogin");
+  assert.equal(h.get("#healerSearch").value, "wanted");
+  await h.fire('[data-tab="mothers"]');
+  await h.fire('[data-tab="healer"]');
+  h.respond("/api/sub2/healer", snapshot(nextRows, changed));
+  await tick();
+  const refresh = h.fire("#btnHealerRefresh");
+  h.respond("/api/sub2/healer", snapshot(nextRows, changed));
+  await refresh;
+  assert.equal(h.get("#healerFilter").value, "needs_relogin");
+  assert.equal(h.get("#healerSearch").value, "wanted");
+  assert.deepEqual(visibleHealerIds(h), ["3"]);
+  const row = h.get("#healerTbody").children[0];
+  const parses = h.document.parses;
+  h.push(changed, { stats: { total: 999 } });
+  assert.equal(h.document.parses, parses);
+  assert.equal(h.get("#healerTbody").children[0], row);
+  assert.equal(h.requests("/api/sub2/healer").length, 4);
+});
