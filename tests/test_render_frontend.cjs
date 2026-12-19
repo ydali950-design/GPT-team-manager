@@ -499,22 +499,24 @@ test("sync busy controls survive reuse, modified sections and tab/view changes, 
 
 const optionsKey = 'gptteam.workbenchOptions.v1';
 
-test('manual options survive reload including unchecked cross join and zero retries', async () => {
+test('manual options override initial defaults and survive reload including zero retries', async () => {
   const h = harness();
-  await h.fire('#chkAllowCrossJoin', 'change', { checked: false });
-  await h.fire('#chkAutoSub2', 'change', { checked: true });
+  assert.equal(h.get('#chkAllowCrossJoin').checked, false);
+  assert.equal(h.get('#chkAutoSub2').checked, true);
+  await h.fire('#chkAllowCrossJoin', 'change', { checked: true });
+  await h.fire('#chkAutoSub2', 'change', { checked: false });
   await h.fire('#chkAutoRebind2fa', 'change', { checked: true });
   await h.fire('#batchConcurrency', 'input', { value: '8' });
   await h.fire('#batchRetry', 'input', { value: '0' });
   const reloaded = harness(h.storage);
-  assert.equal(reloaded.get('#chkAllowCrossJoin').checked, false);
-  assert.equal(reloaded.get('#chkAutoSub2').checked, true);
+  assert.equal(reloaded.get('#chkAllowCrossJoin').checked, true);
+  assert.equal(reloaded.get('#chkAutoSub2').checked, false);
   assert.equal(reloaded.get('#chkAutoRebind2fa').checked, true);
   assert.equal(reloaded.get('#batchConcurrency').value, '8');
   assert.equal(reloaded.get('#batchRetry').value, '0');
   reloaded.push(payload());
-  assert.equal(reloaded.get('#chkAllowCrossJoin').checked, false);
-  assert.equal(reloaded.get('#chkAutoSub2').checked, true);
+  assert.equal(reloaded.get('#chkAllowCrossJoin').checked, true);
+  assert.equal(reloaded.get('#chkAutoSub2').checked, false);
   assert.deepEqual([...h.storage.keys()], [optionsKey]);
   assert.equal(h.pending.filter(r => r.options?.method === 'POST').length, 0);
 });
@@ -554,8 +556,8 @@ test('malformed storage and invalid option types/ranges preserve template defaul
     chkAllowCrossJoin: 'false', chkAutoSub2: 1, batchConcurrency: 65, batchRetry: -1,
   }), JSON.stringify({ batchConcurrency: 0, batchRetry: 6 }), JSON.stringify({ batchConcurrency: 1.5, batchRetry: '0' })]) {
     const h = harness(new Map([[optionsKey, raw]]));
-    assert.equal(h.get('#chkAllowCrossJoin').checked, true);
-    assert.equal(h.get('#chkAutoSub2').checked, false);
+    assert.equal(h.get('#chkAllowCrossJoin').checked, false);
+    assert.equal(h.get('#chkAutoSub2').checked, true);
     assert.equal(h.get('#batchConcurrency').value, '3');
     assert.equal(h.get('#batchRetry').value, '2');
     assert.equal(h.streams.length, 1);
