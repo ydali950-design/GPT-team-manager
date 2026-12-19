@@ -116,10 +116,11 @@ def _sub2_future_timestamp(value: Any, now: float) -> bool:
         return False
 
 
-def classify_sub2_account(raw: dict[str, Any], *, now: datetime | float | None = None) -> dict[str, Any]:
+def classify_sub2_account(raw: dict[str, Any], *, now: datetime | float | None = None,
+                          extra_secrets: Sequence[str] = ()) -> dict[str, Any]:
     """Classify documented account fields without treating ambiguous errors as auth failures."""
     creds = raw.get("credentials") if isinstance(raw.get("credentials"), dict) else {}
-    secrets = [creds.get(key) for key in ("access_token", "refresh_token", "id_token")]
+    secrets = [*extra_secrets, *(creds.get(key) for key in ("access_token", "refresh_token", "id_token"))]
     error = " | ".join(
         str(raw.get(key) or "").strip() for key in ("error_message", "temp_unschedulable_reason")
         if raw.get(key)
@@ -138,7 +139,7 @@ def classify_sub2_account(raw: dict[str, Any], *, now: datetime | float | None =
         health = "rate_limited"
     elif re.search(r"\b401\b", low) or any(marker in low for marker in (
         "unauthorized", "unauthenticated", "invalid_grant", "token_expired", "token expired",
-        "invalid_token", "token revoked", "token has been revoked", "authentication failed",
+        "invalid_token", "token_revoked", "token revoked", "token has been revoked", "authentication failed",
     )):
         health = "needs_relogin"
     elif error or raw.get("status", "active") != "active":
@@ -236,6 +237,7 @@ class Sub2ApiClient:
         *,
         accept: str = "application/json",
         timeout_override: float | None = None,
+        extra_secrets: Sequence[str] = (),
     ) -> tuple[int, str, dict[str, Any]]:
         base = self._base()
         norm_path = "/" + str(path or "").lstrip("/")
@@ -244,7 +246,7 @@ class Sub2ApiClient:
         if accept:
             headers["Accept"] = accept
         sess = self._http or self._pooled_session()
-        secrets = [self.cfg.api_key]
+        secrets = [self.cfg.api_key, *extra_secrets]
         def collect(value):
             if isinstance(value, dict):
                 for key, item in value.items():
@@ -443,7 +445,7 @@ class Sub2ApiClient:
                 pass
         return res
 
-    def test_account(self, remote_id: str | int) -> dict[str, Any]:
+    def test_account(self, remote_id: str | int, *, extra_secrets: Sequence[str] = ()) -> dict[str, Any]:
         aid = str(remote_id or "").strip()
         if not aid:
             raise ProtocolError("缺少 Sub2API 账号 ID", code="sub2_account_id_missing", retryable=False)
@@ -451,6 +453,7 @@ class Sub2ApiClient:
             "POST", f"/api/v1/admin/accounts/{aid}/test", {},
             accept="text/event-stream, application/json",
             timeout_override=max(60.0, float(self.cfg.timeout or 20.0)),
+            extra_secrets=extra_secrets,
         )
         completed = False
         malformed = False
@@ -492,7 +495,7 @@ class Sub2ApiClient:
                     else:
                         malformed = True
         if failure:
-            message = safe_sub2_error(failure, secrets=[self.cfg.api_key])
+            message = safe_sub2_error(failure, secrets=[self.cfg.api_key, *extra_secrets])
             health = classify_sub2_account({"status": "error", "error_message": failure})["health"]
             return {"ok": False, "health": health, "message": message}
         if completed and not malformed and not data_lines:

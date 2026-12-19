@@ -544,7 +544,16 @@ class AccountDB:
             conn.execute("BEGIN IMMEDIATE")
             seat = conn.execute("SELECT * FROM seat_credentials WHERE id=?", (cred_id,)).fetchone()
             if (seat is None or seat["seat_status"] != "active"
-                    or self.is_locally_deleted(seat["email"], seat["workspace_id"])):
+                    or self.is_locally_deleted(seat["email"], seat["workspace_id"])
+                    or str(seat["sub2_account_id"] or "") not in ("", remote_id)):
+                return False
+            record = conn.execute(
+                "SELECT email,workspace_id FROM sub2_heal_records WHERE source=? AND remote_id=?",
+                (source, remote_id),
+            ).fetchone()
+            account = conn.execute("SELECT id FROM child_accounts WHERE email=?", (seat["email"],)).fetchone()
+            if (record is None or account is None or record["email"] != seat["email"]
+                    or record["workspace_id"] != seat["workspace_id"]):
                 return False
             now = utc_now()
             conn.execute("UPDATE seat_credentials SET sub2_account_id=?,sub2_status='active',sub2_error='',"

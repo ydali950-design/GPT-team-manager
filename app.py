@@ -49,7 +49,7 @@ def main() -> None:
     app = create_app(settings, db=store, scheduler=runner, proxy_chain=chain, auto_manager=auto_mgr, matrix_engine=matrix)
 
     def _shutdown(*_args: object) -> None:
-        app.extensions["sub2_healer"].close()
+        healer_stopped = app.extensions["sub2_healer"].close()
         try:
             matrix.stop()
         except Exception:
@@ -63,7 +63,8 @@ def main() -> None:
         except Exception:
             pass
         try:
-            store.close()
+            if healer_stopped:
+                store.close()
         except Exception:
             pass
         try:

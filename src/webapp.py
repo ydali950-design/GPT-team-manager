@@ -271,14 +271,14 @@ def create_app(
     def _guard_healing_mutations():
         if (request.path.startswith("/api/") and request.method in {"POST", "PUT", "PATCH", "DELETE"}
                 and not request.path.startswith("/api/sub2/healer")):
-            if not healer.mutation_lock.acquire(blocking=False):
+            if not healer.begin_mutation():
                 return jsonify({"ok": False, "busy": True, "error": "Sub2 自愈任务运行中，请等待或停止后操作"}), 409
             g.healer_mutation_lock = True
 
     @app.teardown_request
     def _release_healing_mutations(_error):
         if g.pop("healer_mutation_lock", False):
-            healer.mutation_lock.release()
+            healer.end_mutation()
 
     def _mothers_payload() -> list[dict[str, Any]]:
         snaps = {s["profile"]: s for s in store.list_mother_snapshots()}
@@ -1493,7 +1493,8 @@ def create_app(
     @app.route("/api/sub2/healer/run", methods=["POST"])
     def api_sub2_healer_run():
         body = request.get_json(silent=True)
-        if not isinstance(body, dict) or body.get("mode") not in {"sync", "heal"}:
+        if (not isinstance(body, dict) or not isinstance(body.get("mode"), str)
+                or body["mode"] not in {"sync", "heal"}):
             return jsonify({"ok": False, "error": "mode 必须为 sync 或 heal"}), 400
         try:
             state = healer.start(body["mode"], body.get("remote_ids"))

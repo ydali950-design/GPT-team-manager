@@ -63,6 +63,7 @@ def no_request_delay(monkeypatch):
     ("token_expired", "needs_relogin"), ("token expired", "needs_relogin"),
     ("refresh token revoked", "needs_relogin"), ("token has been revoked", "needs_relogin"),
     ("invalid_token", "needs_relogin"), ("authentication failed", "needs_relogin"),
+    ("token_revoked", "needs_relogin"),
     ("unauthorized", "needs_relogin"), ("unauthenticated", "needs_relogin"),
     ("refresh_token", "error"), ("refresh token", "error"), ("expired", "error"),
     ("refresh_token: upstream timeout", "error"), ("proxy lease expired", "error"),
@@ -231,6 +232,21 @@ def test_verification_classifies_full_error_before_truncating_message():
     client, _ = client_for((200, sse({"type": "error", "error": "401 " + "x" * 1000 + " account_deactivated"})))
     result = client.test_account(648)
     assert result["ok"] is False and result["health"] == "deactivated" and len(result["message"]) <= 500
+
+
+@pytest.mark.parametrize("status", [200, 500])
+def test_known_remote_tokens_are_redacted_before_any_transport_truncation(status):
+    secret = "unique-private-remote-token"
+    message = "x" * 490 + secret
+    body = sse({"type": "error", "error": message}) if status == 200 else {"message": message}
+    client, _ = client_for((status, body))
+    if status == 200:
+        output = client.test_account(648, extra_secrets=[secret])["message"]
+    else:
+        with pytest.raises(ProtocolError) as caught:
+            client.test_account(648, extra_secrets=[secret])
+        output = str(caught.value)
+    assert "unique-pr" not in output
 
 
 @pytest.mark.parametrize("method", ["get_account", "test_account"])

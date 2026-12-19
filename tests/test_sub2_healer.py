@@ -3,6 +3,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 import threading
+import os
 
 import pytest
 
@@ -54,8 +55,9 @@ class FakeRemote:
         row = next(row for row in self.rows if str(row["id"]) == sid)
         row.update(status="active", error_message="")
         self.after_apply()
+        return {"code": 0, "data": deepcopy(row)}
 
-    def test_account(self, sid):
+    def test_account(self, sid, *, extra_secrets=()):
         self.tests.append(sid)
         if self.test_error:
             raise self.test_error
@@ -64,6 +66,8 @@ class FakeRemote:
 
 @pytest.fixture
 def case(tmp_path, monkeypatch):
+    for key in ("WEBUI_PASSWORD", "SUB2_AUTO_PATROL", "SUB2_PATROL_INTERVAL", "SUB2_HEAL_CONCURRENCY"):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
     settings = load_settings(tmp_path)
     settings.env_path.write_text("SUB2API_API_BASE=https://sub2.example.test\nSUB2API_API_KEY=secret-api-key\n"
                                 "SUB2_GROUP_IDS=90\nSUB2_HEAL_CONCURRENCY=1\nAUTO_MANAGE_ENABLED=0\n", encoding="utf-8")
@@ -128,16 +132,92 @@ def test_transient_refresh_failure_never_relogs(case, code, status):
     assert state(case)["next_attempt_at"] == 10900
 
 
-@pytest.mark.parametrize("where", ["remote", "local"])
+@pytest.mark.parametrize("where", ["remote", "local", "discovery", "primary"])
 def test_entire_multi_workspace_email_is_skipped(case, where):
     if where == "remote":
         case.fake.rows.append(remote("102", "space-b"))
-    else:
+    elif where == "local":
         case.db.upsert_seat_credential(EMAIL, "space-b", seat_status="active")
+    elif where == "discovery":
+        case.db.update_fields(case.aid, discovered_workspaces='["space-a", "space-b"]')
+    else:
+        case.db.update_fields(case.aid, team_account_id="space-b")
     assert run(case)["skipped"] == 1
     case.healer._token_refresher.assert_not_called()
     case.healer._oauth_fetcher.assert_not_called()
     assert not case.fake.applied and state(case)["state"] == "multi_workspace"
+
+
+def test_email_case_cannot_bypass_multi_workspace_guard(case):
+    case.fake.rows.append(remote("102", "space-b", email="HEAL@example.test"))
+    assert run(case)["skipped"] == 1
+    assert {r["state"] for r in case.healer.snapshot()["records"]} == {"multi_workspace"}
+    case.healer._token_refresher.assert_not_called()
+
+
+def test_regular_requests_can_overlap_but_healing_waits_for_them(case):
+    assert case.healer.begin_mutation()
+    assert case.healer.begin_mutation()
+    try:
+        with pytest.raises(RuntimeError, match="请求"):
+            run(case)
+        assert not case.healer.status()["active"]
+    finally:
+        case.healer.end_mutation()
+        case.healer.end_mutation()
+    assert run(case)["succeeded"] == 1
+
+
+@pytest.mark.parametrize("stage", ["list", "detail", "apply", "test"])
+def test_admin_auth_failure_stops_batch_and_does_not_become_login_error(case, stage):
+    error = ProtocolError("wrong secret-api-key", code="sub2_http_403", status=403)
+    if stage == "list":
+        case.fake.list_accounts = Mock(side_effect=error)
+    elif stage == "detail":
+        case.fake.get_account = Mock(side_effect=error)
+    elif stage == "apply":
+        case.fake.apply_error = error
+    else:
+        case.fake.test_error = error
+    result = run(case)
+    assert result["phase"] == "stopped" and "管理接口鉴权失败" in result["last_error"]
+    assert "secret-api-key" not in str(case.healer.snapshot())
+    case.healer._oauth_fetcher.assert_not_called()
+    if stage in {"list", "detail"}:
+        case.healer._token_refresher.assert_not_called()
+
+
+def test_generic_lookup_error_is_not_claimed_as_remote_deletion(case):
+    case.fake.apply_error = ProtocolError("lookup unavailable", code="sub2_account_lookup_failed", status=404)
+    assert run(case)["failed"] == 1
+    assert state(case)["state"] == "pending_apply"
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"code": 500, "data": {"id": 101}}, {"data": {"id": 999}}])
+def test_invalid_apply_response_does_not_claim_persistence_or_start_verification(case, payload):
+    case.fake.apply_oauth_credentials = Mock(return_value=payload)
+    assert run(case)["failed"] == 1
+    assert state(case)["state"] == "pending_apply"
+    assert not case.fake.tests
+
+
+def test_mapping_changed_during_apply_cannot_overwrite_local_mapping(case):
+    case.fake.after_apply = lambda: case.db.upsert_seat_credential(EMAIL, "space-a", sub2_account_id="102")
+    assert run(case)["failed"] == 1
+    assert case.db.get_seat_credential(case.cid)["sub2_account_id"] == "102"
+    assert not case.fake.tests
+
+
+def test_stop_after_token_rotation_keeps_new_credentials_for_resume(case):
+    def refresh(**_kwargs):
+        case.healer.stop()
+        return oauth()
+    case.healer._token_refresher.side_effect = refresh
+    assert run(case)["phase"] == "stopped"
+    assert state(case)["state"] == "pending_apply" and not case.fake.applied
+    case.healer._token_refresher.side_effect = None
+    assert run(case)["succeeded"] == 1
+    assert case.healer._token_refresher.call_count == 1
 
 
 @pytest.mark.parametrize("deletion", ["account", "seat", "kick", "remote"])
@@ -205,7 +285,8 @@ def test_stop_after_apply_keeps_verification_phase_and_next_run_resumes(case):
 
 
 @pytest.mark.parametrize("body", [{"mode": "heal", "remote_ids": []}, {"mode": "heal"},
-                                   {"mode": "heal", "remote_ids": ["../101"]}, {"mode": "patrol"}, []])
+                                   {"mode": "heal", "remote_ids": ["../101"]}, {"mode": "patrol"},
+                                   {"mode": []}, {"mode": {}}, []])
 def test_api_rejects_empty_or_malformed_selection(case, body):
     assert case.client.post("/api/sub2/healer/run", json=body).status_code == 400
     assert not case.fake.applied
@@ -241,3 +322,80 @@ def test_authentication_and_active_job_mutation_guard(case):
         release.set()
         case.healer._thread.join(5)
     assert not case.healer.status()["active"]
+
+
+@pytest.mark.parametrize("changed_at", ["before_refresh", "before_apply"])
+def test_new_remote_workspace_during_job_prevents_credential_write(case, changed_at):
+    original_list = case.fake.list_accounts
+    calls = []
+    def growing_list():
+        calls.append(True)
+        trigger = 2 if changed_at == "before_refresh" else 3
+        if len(calls) == trigger:
+            case.fake.rows.append(remote("102", "space-b"))
+        return original_list()
+    case.fake.list_accounts = growing_list
+    assert run(case)["skipped"] == 1
+    assert state(case)["state"] == "multi_workspace" and not case.fake.applied
+    if changed_at == "before_refresh":
+        case.healer._token_refresher.assert_not_called()
+
+
+@pytest.mark.parametrize("error", ["account_deactivated", "429 rate limit"])
+def test_health_changes_before_apply_preserve_rotated_token_phase(case, error):
+    original_get = case.fake.get_account
+    calls = []
+    def get(sid):
+        calls.append(sid)
+        if len(calls) == 2:
+            case.fake.rows[0]["error_message"] = error
+        return original_get(sid)
+    case.fake.get_account = get
+    assert run(case)["skipped"] == 1
+    assert state(case)["state"] == "pending_apply" and not case.fake.applied
+    assert case.db.get_seat_credential(case.cid, include_secrets=True)["refresh_token"] == "new-rt"
+
+
+@pytest.mark.parametrize("health", ["rate_limited", "deactivated", "needs_relogin"])
+def test_verification_failure_phase_survives_sync_until_explicit_test_success(case, health):
+    case.fake.test_result = dict(ok=False, health=health, message="temporary verification failure")
+    assert run(case)["failed"] == 1
+    assert state(case)["state"] == "pending_verification"
+    case.healer.start("sync", background=False)
+    assert state(case)["state"] == "pending_verification"
+    assert not state(case)["last_healed_at"]
+    case.fake.test_result = dict(ok=True, health="healthy", message="verified")
+    case.clock.now += 901
+    assert run(case)["succeeded"] == 1
+    assert case.healer._token_refresher.call_count == 1 and len(case.fake.applied) == 1
+
+
+@pytest.mark.parametrize("exception", [False, True])
+def test_remote_credentials_are_redacted_from_verification_results(case, exception):
+    remote_secret = "private-remote-token-not-in-local"
+    case.fake.rows[0]["credentials"]["access_token"] = remote_secret
+    message = "failure " + remote_secret
+    if exception:
+        case.fake.test_error = RuntimeError(message)
+    else:
+        case.fake.test_result = dict(ok=False, health="error", message=message)
+    run(case)
+    assert remote_secret not in str(case.healer.snapshot())
+    assert "[已隐藏]" in state(case)["message"]
+
+
+def test_key_redaction_precedes_diagnostic_truncation(case):
+    case.fake.rows[0]["error_message"] = "401 " + "x" * 486 + "secret-api-key"
+    case.healer.start("sync", background=False)
+    assert "secret-api" not in state(case)["message"]
+
+
+def test_multi_workspace_recheck_happens_before_password_fallback(case):
+    def expired(**_kwargs):
+        case.fake.rows.append(remote("102", "space-b"))
+        raise ProtocolError("invalid_grant", code="invalid_grant")
+    case.healer._token_refresher.side_effect = expired
+    assert run(case)["skipped"] == 1
+    assert state(case)["state"] == "multi_workspace"
+    case.healer._oauth_fetcher.assert_not_called()
+    assert not case.fake.applied
