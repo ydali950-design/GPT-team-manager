@@ -245,6 +245,72 @@ def _mapping_member(raw: Any, workspace_id: str) -> dict[str, Any]:
     return norm_member(raw)
 
 
+_MAPPING_OWNER_ROLES = frozenset(("account-owner", "account-admin", "owner"))
+
+
+def _mapping_local_owner_profiles(
+    settings: Settings,
+    db: AccountDB,
+    workspace_id: str,
+) -> list[dict[str, Any]]:
+    """Build in-memory read-only profiles from exact local Owner seats."""
+    try:
+        seats = db.list_seat_credentials(
+            workspace_id=workspace_id,
+            status="active",
+            limit=50,
+            include_secrets=True,
+        )
+    except Exception:
+        return []
+    if not isinstance(seats, list):
+        return []
+
+    def role_rank(row: Mapping[str, Any]) -> int:
+        return 0 if str(row.get("team_role") or "").strip() == "account-owner" else 1
+
+    profiles: list[dict[str, Any]] = []
+    seen_emails: set[str] = set()
+    for seat in sorted(seats, key=role_rank):
+        if not isinstance(seat, dict):
+            continue
+        if (seat.get("workspace_id") != workspace_id
+                or seat.get("seat_status") != "active"
+                or str(seat.get("team_role") or "").strip() not in _MAPPING_OWNER_ROLES):
+            continue
+        email = str(seat.get("email") or "").strip().casefold()
+        if not email or email in seen_emails:
+            continue
+        token = str(seat.get("access_token") or "").strip()
+        if not token:
+            try:
+                account = db.get_account_by_email(email, include_secrets=True, include_logs=False)
+            except Exception:
+                account = None
+            if isinstance(account, dict) and str(account.get("team_account_id") or "").strip() == workspace_id:
+                account_role = str(account.get("team_role") or "").strip()
+                if account_role in _MAPPING_OWNER_ROLES:
+                    token = str(account.get("web_access_token") or account.get("access_token") or "").strip()
+        if not token:
+            continue
+        authorization = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+        profiles.append(
+            _apply_settings_proxy_pool(
+                {
+                    "account_id": workspace_id,
+                    "email": email,
+                    "authorization": authorization,
+                    "enabled": True,
+                    "plan_type": str(seat.get("plan_type") or "team").strip().lower() or "team",
+                    "structure": "workspace",
+                },
+                settings,
+            )
+        )
+        seen_emails.add(email)
+    return profiles
+
+
 def read_workspace_members_for_mapping(
     settings: Settings,
     db: AccountDB,
@@ -255,8 +321,9 @@ def read_workspace_members_for_mapping(
 ) -> dict[str, Any]:
     """Read complete live membership for one exact workspace, without repairing state.
 
-    Only configured, enabled entries with existing authorization/cookies are used.
-    The database argument is intentionally unused: snapshots cannot verify membership.
+    Only configured, enabled entries with existing authorization/cookies are used first.
+    If no configured entry succeeds, exact active local Owner seats for this workspace
+    provide in-memory read-only OAuth profiles. Snapshots never verify membership.
     At most three entries and 50 pages of 100 members are read, with a 12-second
     request timeout and no retries, session refresh, or login.
     """
@@ -270,15 +337,13 @@ def read_workspace_members_for_mapping(
                 or workspace_id != workspace_id.strip() or workspace_id == "default"):
             raise _mapping_membership_unverified()
         data = team_config.load_all()
-        accounts = data.get("accounts")
+        accounts = data.get("accounts") if isinstance(data, dict) else {}
         if not isinstance(accounts, dict):
-            raise _mapping_membership_unverified()
-        attempted = 0
+            accounts = {}
+        profile_specs: list[tuple[str, dict[str, Any]]] = []
         seen_profiles: set[str] = set()
         for name in settings.mother_profiles():
             check_cancel()
-            if attempted >= 3:
-                break
             if name in seen_profiles:
                 continue
             seen_profiles.add(name)
@@ -293,8 +358,18 @@ def read_workspace_members_for_mapping(
             if not any(isinstance(entry.get(key), str) and entry[key].strip()
                        for key in ("authorization", "cookie")):
                 continue
+            profile_specs.append((name, _apply_settings_proxy_pool({**team_config.DEFAULT_PROFILE, **entry, "name": name}, settings)))
+
+        for index, profile in enumerate(_mapping_local_owner_profiles(settings, db, workspace_id), start=1):
+            profile_specs.append((f"local-owner-{index}", profile))
+
+        attempted = 0
+        for name, profile in profile_specs:
+            check_cancel()
+            if attempted >= 3:
+                break
             attempted += 1
-            profile = _apply_settings_proxy_pool({**team_config.DEFAULT_PROFILE, **entry, "name": name}, settings)
+            profile = {**profile, "name": name}
             # Client.request starts attempt at -1: retries=0 makes exactly one attempt.
             profile.update(auto_heal=False, timeout=12.0, retries=0, qps_delay=0)
             check_cancel()

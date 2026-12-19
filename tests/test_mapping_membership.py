@@ -46,6 +46,9 @@ def env(monkeypatch):
     )
 
     class UnusedDB:
+        def list_seat_credentials(self, **kwargs):
+            return []
+
         def __getattr__(self, name):
             db_access.append(name)
             raise AssertionError("Database/cache access is forbidden")
@@ -197,10 +200,49 @@ def test_invalid_or_nonexact_workspace_never_reads(env, workspace_id):
 @pytest.mark.parametrize("accounts", [{}, {"primary": profile("elsewhere")},
                                       {"primary": profile(enabled=False)},
                                       {"primary": profile(authorization="")}, [], None])
-def test_no_valid_entry_fails_without_database_fallback(env, accounts):
+def test_no_valid_entry_fails_without_space_owner_credential(env, accounts):
     env.config["accounts"] = accounts
     unverified(env)
     assert not env.clients
+
+
+def test_exact_active_owner_seat_oauth_is_used_when_profile_is_missing(env):
+    env.config["accounts"] = {}
+    env.settings.mother_profiles.side_effect = lambda: []
+    env.db = SimpleNamespace(list_seat_credentials=Mock(return_value=[
+        {"id": "seat-owner", "email": "owner@example.test", "workspace_id": WORKSPACE,
+         "seat_status": "active", "team_role": "account-owner", "access_token": "owner-token",
+         "plan_type": "team"},
+    ]))
+    env.scripts["local-owner-1"] = [page([member(email="owner@example.test")])]
+
+    result = read(env)
+
+    assert result["workspace_id"] == WORKSPACE
+    assert result["members"][0]["email"] == "owner@example.test"
+    assert env.clients[0].profile["account_id"] == WORKSPACE
+    assert env.clients[0].profile["authorization"] == "Bearer owner-token"
+    env.db.list_seat_credentials.assert_called_once_with(
+        workspace_id=WORKSPACE, status="active", limit=50, include_secrets=True
+    )
+
+
+def test_owner_seat_is_preferred_over_other_local_roles(env):
+    env.config["accounts"] = {}
+    env.settings.mother_profiles.side_effect = lambda: []
+    env.db = SimpleNamespace(list_seat_credentials=Mock(return_value=[
+        {"id": "seat-member", "email": "member@example.test", "workspace_id": WORKSPACE,
+         "seat_status": "active", "team_role": "standard-user", "access_token": "member-token",
+         "plan_type": "team"},
+        {"id": "seat-owner", "email": "owner@example.test", "workspace_id": WORKSPACE,
+         "seat_status": "active", "team_role": "account-owner", "access_token": "owner-token",
+         "plan_type": "team"},
+    ]))
+    env.scripts["local-owner-1"] = [page([member(email="owner@example.test")])]
+
+    read(env)
+
+    assert env.clients[0].profile["authorization"] == "Bearer owner-token"
 
 
 @pytest.mark.parametrize("status", [401, 403, 429, 500])
