@@ -539,6 +539,26 @@ class AccountDB:
         self.notify_change()
         return True
 
+    def bind_sub2_missing_account(self, expected: dict, remote_id: str) -> bool:
+        """Bind a manual push without reviving deleted rows or replacing newer credentials."""
+        with self._write_lock, self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            seat = conn.execute("SELECT * FROM seat_credentials WHERE id=?", (expected["id"],)).fetchone()
+            if (seat is None or seat["seat_status"] != "active"
+                    or any(seat[key] != expected[key] for key in
+                           ("email", "workspace_id", "sub2_account_id", "access_token", "refresh_token"))
+                    or self.is_locally_deleted(seat["email"], seat["workspace_id"])
+                    or conn.execute("SELECT id FROM child_accounts WHERE email=?", (seat["email"],)).fetchone() is None):
+                return False
+            now = utc_now()
+            conn.execute("UPDATE seat_credentials SET sub2_account_id=?,sub2_status='active',sub2_error='',"
+                         "updated_at=? WHERE id=?", (remote_id, now, expected["id"]))
+            conn.execute("UPDATE child_accounts SET sub2_account_id=?,sub2_status='active',sub2_error='',"
+                         "updated_at=? WHERE email=? AND team_account_id=?",
+                         (remote_id, now, seat["email"], seat["workspace_id"]))
+        self.notify_change()
+        return True
+
     def mark_sub2_heal_applied(self, source: str, remote_id: str, cred_id: str) -> bool:
         with self._write_lock, self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")

@@ -427,6 +427,27 @@ class Sub2ApiClient:
             return {}
         return self._request_json("PUT", f"/api/v1/admin/accounts/{aid}", {"group_ids": gids})
 
+    def push_missing_oauth_result(self, oauth_res: CodexOAuthResult, *, name: str = "",
+                                 before_create: Callable[[], bool]) -> dict[str, Any]:
+        """Explicit manual creation only; an existing email must never be overwritten."""
+        email = str(oauth_res.email or "").strip().casefold()
+        if not email or not oauth_res.account_id or not oauth_res.access_token or not oauth_res.refresh_token:
+            raise ProtocolError("缺少邮箱、空间或完整 OAuth 凭证", code="sub2_identity_missing", retryable=False)
+        with self._creation_lock:
+            for row in self.list_accounts():
+                if row.get("platform") != "openai" or row.get("type") != "oauth":
+                    continue
+                creds = row.get("credentials")
+                remote_email = creds.get("email") if isinstance(creds, dict) else None
+                if not isinstance(remote_email, str) or not remote_email.strip():
+                    raise ProtocolError("远端账号缺少邮箱，无法确认缺失，未执行创建",
+                                        code="sub2_identity_missing", retryable=False)
+                if remote_email.strip().casefold() == email:
+                    raise ProtocolError("远端已存在此邮箱，已跳过补推", code="sub2_account_exists", retryable=False)
+            if not before_create():
+                raise ProtocolError("账号状态或配置已变化，已跳过补推", code="sub2_push_cancelled", retryable=False)
+            return self.create_account_from_oauth_result(oauth_res, name=name, update_existing_on_conflict=False)
+
     def apply_oauth_credentials(
         self, sub2_account_id: str | int, oauth_res: CodexOAuthResult, *, sync_groups: bool = True,
     ) -> dict[str, Any]:
@@ -508,6 +529,7 @@ class Sub2ApiClient:
         *,
         name: str = "",
         extra_notes: str = "",
+        update_existing_on_conflict: bool = True,
     ) -> dict[str, Any]:
         """Try direct admin account creation first (if supported) or fall back cleanly."""
         creds: dict[str, Any] = {
@@ -550,6 +572,8 @@ class Sub2ApiClient:
             return {"id": sub2_id, "message": f"已入池 Sub2API #{sub2_id}", "raw": payload}
         except ProtocolError as exc:
             if exc.status == 409:
+                if not update_existing_on_conflict:
+                    raise ProtocolError("远端账号已存在，未覆盖其凭证", code="sub2_account_exists", retryable=False) from exc
                 existing_id = self.find_existing_account_id(email=oauth_res.email, account_id=oauth_res.account_id)
                 if existing_id:
                     self.apply_oauth_credentials(existing_id, oauth_res)

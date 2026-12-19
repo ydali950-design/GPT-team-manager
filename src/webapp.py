@@ -1508,6 +1508,19 @@ def create_app(
     def api_sub2_healer_stop():
         return jsonify({"ok": True, "healer": healer.stop()})
 
+    @app.route("/api/sub2/healer/push-missing", methods=["POST"])
+    def api_sub2_healer_push_missing():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"credential_ids"}:
+            return jsonify({"ok": False, "error": "请提供 credential_ids 本地凭证 ID 数组"}), 400
+        try:
+            state = healer.start("push_missing", credential_ids=body["credential_ids"])
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "busy": True, "error": str(exc)}), 409
+        return jsonify({"ok": True, "started": True, "healer": state})
+
     @app.route("/api/sub2/healer/config", methods=["POST"])
     def api_sub2_healer_config():
         body = request.get_json(silent=True)
