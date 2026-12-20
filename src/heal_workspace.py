@@ -56,19 +56,28 @@ def _exact_fields(data: dict, keys: tuple[str, ...], code: str, *, required=True
 
 
 def _plan(account: dict, item: dict, code: str) -> str:
-    plans = []
+    # TeamAPI.seat_report distinguishes plan_type from the product name in
+    # entitlement.subscription_plan. They are not aliases or equal taxonomies.
+    product_name = None
     if "entitlement" in item:
         entitlement = item["entitlement"]
         if not isinstance(entitlement, dict):
             raise _fail(code)
         if "subscription_plan" in entitlement:
-            plans.append(entitlement["subscription_plan"])
+            product_name = entitlement["subscription_plan"]
+            if (not isinstance(product_name, str) or not product_name.strip()
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in product_name)):
+                raise _fail(code)
     if "plan_type" in account:
-        plans.append(account["plan_type"])
-    if (not plans or any(not isinstance(plan, str) or plan not in _PLANS for plan in plans)
-            or len(set(plans)) != 1):
-        raise _fail(code)
-    return plans[0]
+        plan = account["plan_type"]
+        if not isinstance(plan, str) or plan not in _PLANS:
+            raise _fail(code)
+        return plan
+    # TRACE.md records this exact subscription; the task confirms it as Team
+    # evidence. No other product name, display label or spelling is inferred.
+    if product_name == "chatgptteamplan":
+        return "team"
+    raise _fail(code)
 
 
 def _check_discovery(payload: dict, workspace_id: str) -> None:
@@ -85,6 +94,8 @@ def _check_discovery(payload: dict, workspace_id: str) -> None:
         account = item.get("account", item)
         if not isinstance(account, dict):
             raise _fail(code)
+        # The documented parser reads IDs inside each value, not dictionary
+        # keys. Key-only identities remain unsupported, incomplete proof.
         account_id = _exact_fields(account, ("account_id", "id"), code)
         if account_id == "default" or account_id in seen:
             raise _fail(code)

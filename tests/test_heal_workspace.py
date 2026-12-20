@@ -29,10 +29,12 @@ REAL_PROTOCOL_SESSION = protocol_login.ProtocolSession
 
 
 def workspace(workspace_id=WORKSPACE, plan="team", **fields):
-    return {"account": {"account_id": workspace_id, "plan_type": plan,
+    item = {"account": {"account_id": workspace_id, "plan_type": plan,
                         "structure": "workspace" if plan in ("team", "business", "enterprise", "edu")
-                        else "personal", "is_deactivated": False, **fields},
-            "entitlement": {"subscription_plan": plan}}
+                        else "personal", "is_deactivated": False, **fields}}
+    if plan == "team":
+        item["entitlement"] = {"subscription_plan": "chatgptteamplan"}
+    return item
 
 
 def discovery(*entries):
@@ -212,6 +214,82 @@ def test_documented_team_plans_are_accepted(env, plan):
     env.responses[0] = discovery(workspace(plan=plan))
     env.responses[1]["plan_type"] = plan
     assert read()["seats_entitled"] == 5
+
+
+@pytest.fixture(params=["discovery", "subscription"])
+def plan_response(env, request):
+    if request.param == "discovery":
+        item = env.responses[0]["accounts"][0]
+        return SimpleNamespace(item=item, account=item["account"], code="identity_mismatch", reads=1)
+    item = env.responses[1]
+    return SimpleNamespace(item=item, account=item, code="membership_unverified", reads=2)
+
+
+@pytest.mark.parametrize("product_name", ["chatgptteamplan", "fixture-product-name"])
+def test_plan_type_is_authoritative_and_product_name_is_separate(env, plan_response, product_name):
+    plan_response.item["entitlement"] = {"subscription_plan": product_name}
+    assert read()["workspace_id"] == WORKSPACE
+
+
+def test_exact_documented_product_proves_team_when_plan_type_is_absent(env, plan_response):
+    del plan_response.account["plan_type"]
+    plan_response.item["entitlement"] = {"subscription_plan": "chatgptteamplan"}
+    assert read()["workspace_id"] == WORKSPACE
+
+
+@pytest.mark.parametrize("product_name", ["team", "business", "Business", "free", "plus", "pro",
+                                         "CHATGPTTEAMPLAN", "chatgptteamplan ", "fixture-product-name"])
+def test_other_product_names_alone_do_not_infer_plan_type(env, plan_response, product_name):
+    del plan_response.account["plan_type"]
+    plan_response.item["entitlement"] = {"subscription_plan": product_name}
+    refused(plan_response.code)
+    assert len(env.calls) == plan_response.reads
+
+
+@pytest.mark.parametrize("plan", [None, "", "TEAM", "chatgptteamplan", "fixture-plan-type"])
+def test_invalid_present_plan_type_does_not_fall_back_to_product_name(env, plan_response, plan):
+    plan_response.account["plan_type"] = plan
+    plan_response.item["entitlement"] = {"subscription_plan": "chatgptteamplan"}
+    refused(plan_response.code)
+
+
+@pytest.mark.parametrize("product_name", [None, "", [], {}])
+def test_malformed_product_name_still_fails_closed(env, plan_response, product_name):
+    plan_response.item["entitlement"] = {"subscription_plan": product_name}
+    refused(plan_response.code)
+
+
+@pytest.mark.parametrize("plan", ["free", "plus", "pro"])
+def test_product_name_does_not_override_authoritative_non_team_target(env, plan_response, plan):
+    plan_response.account["plan_type"] = plan
+    plan_response.item["entitlement"] = {"subscription_plan": "chatgptteamplan"}
+    refused("identity_mismatch")
+
+
+@pytest.mark.parametrize("plan", ["free", "plus", "pro", None])
+def test_secondary_identity_is_counted_using_type_or_exact_documented_product(env, plan):
+    other = workspace("other-space", "team" if plan is None else plan)
+    other["entitlement"] = {"subscription_plan": "chatgptteamplan"}
+    if plan is None:
+        del other["account"]["plan_type"]
+    env.responses[0] = discovery(workspace(), other)
+    if plan == "free":
+        assert read()["workspace_id"] == WORKSPACE
+    else:
+        refused("multi_workspace")
+        assert len(env.calls) == 1
+
+
+@pytest.mark.parametrize("missing_id", [WORKSPACE, "other-space", "free-space"])
+def test_discovery_dictionary_key_alone_is_not_supported_identity_proof(env, missing_id):
+    entries = {WORKSPACE: workspace(), "other-space": workspace("other-space"),
+               "free-space": workspace("free-space", "free")}
+    if missing_id == WORKSPACE:
+        entries = {WORKSPACE: entries[WORKSPACE]}
+    del entries[missing_id]["account"]["account_id"]
+    env.responses[0] = {"accounts": entries}
+    refused("identity_mismatch")
+    assert len(env.calls) == 1
 
 
 @pytest.mark.parametrize("payload", [
