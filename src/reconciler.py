@@ -15,6 +15,7 @@ from typing import Any
 from .config import Settings
 from .db import AccountDB, utc_now
 from .matrix_engine import MatrixEngine
+from .scheduler import push_seat_to_sub2, sub2_push_config
 
 
 class SeatReconciler:
@@ -105,30 +106,16 @@ class SeatReconciler:
 
     def push_unpushed_to_sub2(self, *, workspace_id: str = "", cred_ids: list[str] | None = None) -> dict[str, Any]:
         """Push active paid seat_credentials with OAuth to Sub2API (creates new or refreshes existing)."""
-        from teamctl.vendor.oauth_protocol import CodexOAuthResult
-        from .sub2_bridge import Sub2ApiClient, Sub2ApiConfig, parse_group_ids
+        from .sub2_bridge import Sub2ApiClient, safe_sub2_error
 
         base_url = self.settings.get("SUB2API_API_BASE", "").strip()
         api_key = self.settings.get("SUB2API_API_KEY", "").strip()
         if not base_url or not api_key:
             return {"pushed": 0, "total": 0, "errors": ["未配置 SUB2API_API_BASE 或 SUB2API_API_KEY"]}
-        cfg = Sub2ApiConfig(
-            api_base=base_url,
-            api_key=api_key,
-            auth_header=self.settings.get("SUB2API_AUTH_HEADER", "x-api-key"),
-            auth_prefix=self.settings.get("SUB2API_AUTH_PREFIX", ""),
-            auth_url_path=self.settings.get("SUB2_CODEX_AUTH_URL_PATH", "/api/v1/admin/openai/generate-auth-url"),
-            callback_path=self.settings.get("SUB2_CODEX_CALLBACK_PATH", "/api/v1/admin/openai/create-from-oauth"),
-            payload_mode=self.settings.get("SUB2_CALLBACK_PAYLOAD_MODE", "create_from_oauth"),
-            concurrency=self.settings.get_int("SUB2_CONCURRENCY", 3, minimum=1, maximum=20),
-            priority=self.settings.get_int("SUB2_PRIORITY", 50, minimum=0, maximum=1000),
-            proxy_key=self.settings.get("SUB2API_PROXY_KEY", ""),
-            group_ids=tuple(parse_group_ids(self.settings.get("SUB2_GROUP_IDS", ""))),
-            timeout=float(self.settings.get_int("SUB2API_TIMEOUT", 20, minimum=5, maximum=120)),
-        )
+        cfg = sub2_push_config(self.settings)
         rows = (
             self.db.list_seat_credentials_by_ids(cred_ids, include_secrets=True)
-            if cred_ids
+            if cred_ids is not None
             else self.db.list_seat_credentials(workspace_id=workspace_id, status="with_oauth", limit=2000, include_secrets=True)
         )
         targets = [
@@ -148,29 +135,18 @@ class SeatReconciler:
         for r in targets:
             if self.matrix._stop_event.is_set():
                 break
-            oauth = CodexOAuthResult(
-                email=r["email"],
-                access_token=r["access_token"],
-                refresh_token=r["refresh_token"],
-                id_token=r.get("id_token") or "",
-                account_id=r["workspace_id"],
-                plan_type=r.get("plan_type") or "team",
-                expires_at=r.get("expires_at") or "",
-                last_refresh=r.get("last_refresh") or "",
-            )
             try:
-                existing_s2 = str(r.get("sub2_account_id") or "").strip()
-                disp = f"{r['email']} ({r['workspace_id'][:8]})"
-                res = client.push_oauth_result(oauth, existing_account_id=existing_s2, name=disp)
-                self.db.upsert_seat_credential(
-                    r["email"], r["workspace_id"], sub2_account_id=str(res["id"]), sub2_status="active", sub2_error="",
+                push_seat_to_sub2(
+                    self.db, self.settings, cfg, client, r, quota_fn=self.matrix._quota_fn,
+                    proxy=self.matrix._pick_proxy(), stop_event=self.matrix._stop_event,
+                    name=f"{r['email']} ({r['workspace_id'][:8]})",
                 )
                 pushed += 1
             except Exception as exc:
                 if getattr(exc, "code", "") == "sub2_cancelled":
                     break
-                self.db.upsert_seat_credential(r["email"], r["workspace_id"], sub2_status="error", sub2_error=str(exc)[:240])
-                errors.append(f"{r['email']} ({r['workspace_id'][:8]}): {exc}")
+                error = safe_sub2_error(exc, secrets=[r["access_token"], r["refresh_token"], r["id_token"], cfg.api_key])
+                errors.append(f"{r['email']} ({r['workspace_id'][:8]}): {error}")
         return {"pushed": pushed, "total": len(targets), "failed": len(errors), "errors": errors}
 
     def run_full(

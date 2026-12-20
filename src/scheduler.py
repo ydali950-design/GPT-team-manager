@@ -17,10 +17,11 @@ from teamctl.vendor.oauth_protocol import (
 )
 
 from .config import Settings
-from .db import AccountDB, utc_now
+from .db import AccountDB, seat_cred_id, utc_now
 from .rebind_service import rebind_child_2fa
 from .sms_bridge import SmsReceiverClient, SmsReceiverConfig
-from .sub2_bridge import Sub2ApiClient, Sub2ApiConfig, parse_group_ids
+from .sub2_bridge import Sub2ApiClient, Sub2ApiConfig, parse_group_ids, safe_sub2_error
+from .sub2_quota import measure_oauth_for_push
 from .team_bridge import (
     auto_group_discovered_workspaces,
     ensure_child_joined_as_owner,
@@ -32,6 +33,131 @@ from .team_bridge import (
     sync_mother_snapshot,
     web_login_and_discover,
 )
+
+
+def sub2_push_config(settings: Settings) -> Sub2ApiConfig:
+    return Sub2ApiConfig(
+        api_base=settings.get("SUB2API_API_BASE", ""),
+        api_key=settings.get("SUB2API_API_KEY", ""),
+        auth_header=settings.get("SUB2API_AUTH_HEADER", "x-api-key"),
+        auth_prefix=settings.get("SUB2API_AUTH_PREFIX", ""),
+        auth_url_path=settings.get("SUB2_CODEX_AUTH_URL_PATH", "/api/v1/admin/openai/generate-auth-url"),
+        callback_path=settings.get("SUB2_CODEX_CALLBACK_PATH", "/api/v1/admin/openai/create-from-oauth"),
+        payload_mode=settings.get("SUB2_CALLBACK_PAYLOAD_MODE", "create_from_oauth"),
+        concurrency=settings.get_int("SUB2_CONCURRENCY", 3, minimum=1, maximum=20),
+        priority=settings.get_int("SUB2_PRIORITY", 50, minimum=0, maximum=1000),
+        proxy_key=settings.get("SUB2API_PROXY_KEY", ""),
+        group_ids=tuple(parse_group_ids(settings.get("SUB2_GROUP_IDS", ""))),
+        timeout=float(settings.get_int("SUB2API_TIMEOUT", 20, minimum=5, maximum=120)),
+    )
+
+
+class _SeatPushGuard:
+    """Recheck the same local identity at every network boundary and before writes."""
+
+    seat_keys = ("id", "account_id", "email", "workspace_id", "seat_status", "sub2_account_id",
+                 "created_at", "updated_at", "access_token", "refresh_token", "id_token",
+                 "expires_at", "last_refresh", "plan_type")
+    account_keys = ("id", "email", "created_at", "team_account_id", "chatgpt_account_id", "sub2_account_id",
+                    "access_token", "refresh_token", "id_token", "expires_at", "last_refresh", "plan_type",
+                    "password", "totp_secret")
+
+    def __init__(self, db, settings, cfg, stop_event, seat, account=None):
+        self.db, self.settings, self.cfg, self.stop_event = db, settings, cfg, stop_event
+        self.seat = seat
+        self.account = account if account is not None else db.get_account(
+            seat["account_id"], include_secrets=True, include_logs=False)
+
+    def check(self):
+        if self.stop_event.is_set():
+            raise ProtocolError("Sub2API 推送已停止", code="sub2_cancelled", retryable=False)
+        if sub2_push_config(self.settings) != self.cfg:
+            raise ProtocolError("Sub2API 配置已变化，已停止推送", code="sub2_push_changed", retryable=False)
+        with self.db._write_lock:
+            seat = self.db.get_seat_credential(self.seat["id"], include_secrets=True)
+            account = self.db.get_account(self.seat["account_id"], include_secrets=True, include_logs=False)
+            if (not seat or not account or not self.account or seat["seat_status"] != "active"
+                    or seat["email"] != account["email"]
+                    or any(seat[key] != self.seat[key] for key in self.seat_keys)
+                    or any(account[key] != self.account[key] for key in self.account_keys)
+                    or self.db.is_locally_deleted(seat["email"], seat["workspace_id"])):
+                raise ProtocolError("本地账号、凭证或映射已变化，已停止推送", code="sub2_push_changed", retryable=False)
+
+    # Sub2ApiClient checks its cancellation event immediately before each request,
+    # including lookup recovery, create, group updates and rate-limit retries.
+    def is_set(self):
+        self.check()
+        return False
+
+    def wait(self, timeout=None):
+        self.stop_event.wait(timeout)
+        self.check()
+        return False
+
+    def save_quota(self, quota):
+        with self.db._write_lock:
+            self.check()
+            saved = self.db.save_seat_push_quota(self.seat, quota)
+            if saved is None:
+                raise ProtocolError("额度保存前凭证已变化，未推送", code="sub2_push_changed", retryable=False)
+            self.seat = saved
+            if (self.account["team_account_id"] == saved["workspace_id"]
+                    and self.account["chatgpt_account_id"] == saved["workspace_id"]
+                    and all(self.account[key] == saved[key] for key in
+                            ("access_token", "refresh_token", "id_token", "sub2_account_id"))):
+                self.account = {**self.account, "plan_type": quota["plan_type"]}
+
+    def save_status(self, *, remote_id=None, error=""):
+        # UPDATE only: neither a successful response nor an exception can recreate
+        # an account/seat deleted while the network request was in flight.
+        with self.db._write_lock, self.db._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.check()
+            except ProtocolError:
+                return False
+            status = "active" if remote_id is not None else "error"
+            mapping = self.seat["sub2_account_id"] if remote_id is None else remote_id
+            values = (mapping, status, error, utc_now())
+            conn.execute("UPDATE seat_credentials SET sub2_account_id=?,sub2_status=?,sub2_error=?,updated_at=? WHERE id=?",
+                         (*values, self.seat["id"]))
+            if (self.account["team_account_id"] == self.seat["workspace_id"]
+                    and self.account["chatgpt_account_id"] == self.seat["workspace_id"]
+                    and all(self.account[key] == self.seat[key] for key in
+                            ("access_token", "refresh_token", "id_token", "sub2_account_id"))):
+                conn.execute("UPDATE child_accounts SET sub2_account_id=?,sub2_status=?,sub2_error=?,updated_at=? WHERE id=?",
+                             (*values, self.account["id"]))
+        self.db.notify_change()
+        return True
+
+
+def push_seat_to_sub2(db, settings, cfg, client, seat, *, quota_fn, proxy, stop_event,
+                      name="", extra_notes="", account=None):
+    guard = _SeatPushGuard(db, settings, cfg, stop_event, seat, account)
+    oauth = CodexOAuthResult(
+        email=seat["email"], access_token=seat["access_token"], refresh_token=seat["refresh_token"],
+        id_token=seat["id_token"], account_id=seat["workspace_id"], plan_type=seat["plan_type"],
+        expires_at=seat["expires_at"], last_refresh=seat["last_refresh"],
+    )
+    client.cancel_event = guard
+    try:
+        guard.check()
+        oauth, quota = measure_oauth_for_push(oauth, quota_fn=quota_fn, proxy=proxy, cancel_event=guard)
+        guard.save_quota(quota)
+        guard.check()
+        result = client.push_oauth_result(oauth, existing_account_id=seat["sub2_account_id"],
+                                         name=name, extra_notes=extra_notes)
+        if not guard.save_status(remote_id=str(result["id"])):
+            guard.check()
+            raise ProtocolError("推送后本地状态已变化，未回写", code="sub2_push_changed", retryable=False)
+        return result
+    except Exception as exc:
+        error = safe_sub2_error(exc, secrets=[oauth.access_token, oauth.refresh_token, oauth.id_token, cfg.api_key])
+        guard.save_status(error=error[:240])
+        exc.sub2_push_failed = True
+        raise
+    finally:
+        client.cancel_event = stop_event
 
 
 class TeamBatchScheduler:
@@ -91,20 +217,7 @@ class TeamBatchScheduler:
         self._thread: threading.Thread | None = None
 
     def sub2_config(self) -> Sub2ApiConfig:
-        return Sub2ApiConfig(
-            api_base=self.settings.get("SUB2API_API_BASE", ""),
-            api_key=self.settings.get("SUB2API_API_KEY", ""),
-            auth_header=self.settings.get("SUB2API_AUTH_HEADER", "x-api-key"),
-            auth_prefix=self.settings.get("SUB2API_AUTH_PREFIX", ""),
-            auth_url_path=self.settings.get("SUB2_CODEX_AUTH_URL_PATH", "/api/v1/admin/openai/generate-auth-url"),
-            callback_path=self.settings.get("SUB2_CODEX_CALLBACK_PATH", "/api/v1/admin/openai/create-from-oauth"),
-            payload_mode=self.settings.get("SUB2_CALLBACK_PAYLOAD_MODE", "create_from_oauth"),
-            concurrency=self.settings.get_int("SUB2_CONCURRENCY", 3, minimum=1, maximum=20),
-            priority=self.settings.get_int("SUB2_PRIORITY", 50, minimum=0, maximum=1000),
-            proxy_key=self.settings.get("SUB2API_PROXY_KEY", ""),
-            group_ids=tuple(parse_group_ids(self.settings.get("SUB2_GROUP_IDS", ""))),
-            timeout=float(self.settings.get_int("SUB2API_TIMEOUT", 20, minimum=5, maximum=120)),
-        )
+        return sub2_push_config(self.settings)
 
     def sms_config(self) -> SmsReceiverConfig:
         return SmsReceiverConfig(
@@ -783,76 +896,75 @@ class TeamBatchScheduler:
                     )
 
     def _step_push_sub2(self, account_id: str, *, retry_limit: int) -> None:
-        acc = self.db.get_account(account_id, include_secrets=True) or {}
-        email = str(acc.get("email") or "")
-        password = str(acc.get("password") or "")
-        totp = str(acc.get("totp_secret") or "")
-        team_wid = str(acc.get("team_account_id") or acc.get("chatgpt_account_id") or "").strip()
         cfg = self.sub2_config()
+        with self.db._write_lock:
+            acc = self.db.get_account(account_id, include_secrets=True, include_logs=False)
+            if not acc:
+                raise ProtocolError("本地账号已不存在", code="sub2_push_changed", retryable=False)
+            has_oauth = bool(acc["access_token"] and acc["refresh_token"])
+            # An existing token is scoped to chatgpt_account_id, never to the
+            # account's currently selected Team workspace.
+            wid = acc["chatgpt_account_id"] if has_oauth else (acc["team_account_id"] or acc["chatgpt_account_id"])
+            if not wid:
+                raise ProtocolError("缺少 OAuth 工作空间身份", code="missing_oauth", retryable=False)
+            seat_id = seat_cred_id(acc["email"], wid)
+            seat = self.db.get_seat_credential(seat_id, include_secrets=True)
+            if self.db.is_locally_deleted(acc["email"], wid):
+                raise ProtocolError("本地账号或席位已删除", code="sub2_push_changed", retryable=False)
+            if seat is None:
+                self.db.upsert_seat_credential(
+                    acc["email"], wid, account_id=account_id, sub2_account_id=acc["sub2_account_id"],
+                    **{key: acc[key] for key in ("access_token", "refresh_token", "id_token",
+                                                "expires_at", "last_refresh", "plan_type")},
+                )
+                seat = self.db.get_seat_credential(seat_id, include_secrets=True)
+            guard = _SeatPushGuard(self.db, self.settings, cfg, self._stop_event, seat, acc)
+            guard.check()
+            if seat["workspace_id"] != wid:
+                raise ProtocolError("账号与席位空间身份不一致", code="identity_mismatch", retryable=False)
+            if seat["sub2_account_id"] != acc["sub2_account_id"]:
+                raise ProtocolError("账号与席位映射不一致", code="sub2_push_changed", retryable=False)
+            if has_oauth and any(seat[key] != acc[key] for key in ("access_token", "refresh_token", "id_token")):
+                raise ProtocolError("账号与席位凭证不一致", code="sub2_push_changed", retryable=False)
+
+        if not has_oauth:
+            if not acc["password"] or not acc["totp_secret"]:
+                raise ProtocolError("缺少账密2FA，无法获取定向 OAuth", code="missing_material", retryable=False)
+
+            def fetch(proxy):
+                guard.check()
+                return self._oauth_fetcher(
+                    email=acc["email"], password=acc["password"], totp_secret=acc["totp_secret"],
+                    target_workspace_id=wid, proxy=proxy, cancel_event=guard,
+                    stage_cb=lambda st: self.db.update_fields(account_id, stage=st),
+                    log=lambda m: self.db.append_log(account_id, m, stage="推送前获取OAuth", proxy=proxy),
+                )
+
+            oauth = self._run_with_proxy_retry(account_id, "推送前获取OAuth", fetch, retry_limit=retry_limit)
+            if (oauth.email != acc["email"] or oauth.account_id != wid
+                    or not oauth.access_token or not oauth.refresh_token):
+                raise ProtocolError("定向 OAuth 身份不匹配或凭证不完整", code="identity_mismatch", retryable=False)
+            with self.db._write_lock, self.db._conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                guard.check()
+                values = (oauth.access_token, oauth.refresh_token, oauth.id_token or "", oauth.plan_type or "",
+                          oauth.expires_at or "", oauth.last_refresh or utc_now(), utc_now())
+                assignments = "access_token=?,refresh_token=?,id_token=?,plan_type=?,expires_at=?,last_refresh=?,updated_at=?"
+                conn.execute(f"UPDATE child_accounts SET {assignments},chatgpt_account_id=? WHERE id=?",
+                             (*values, wid, account_id))
+                conn.execute(f"UPDATE seat_credentials SET {assignments} WHERE id=?", (*values, seat_id))
+                seat = self.db.get_seat_credential(seat_id, include_secrets=True)
+                acc = self.db.get_account(account_id, include_secrets=True, include_logs=False)
+            self.db.notify_change()
+
         client = self._sub2_client_factory(cfg)
-        client.cancel_event = self._stop_event
-
-        oauth = CodexOAuthResult(
-            email=email,
-            access_token=str(acc.get("access_token") or ""),
-            refresh_token=str(acc.get("refresh_token") or ""),
-            id_token=str(acc.get("id_token") or ""),
-            account_id=str(acc.get("chatgpt_account_id") or team_wid or ""),
-            plan_type=str(acc.get("plan_type") or "team"),
-            expires_at=str(acc.get("expires_at") or ""),
-            last_refresh=str(acc.get("last_refresh") or ""),
+        created = push_seat_to_sub2(
+            self.db, self.settings, cfg, client, seat, quota_fn=self._quota_fn,
+            proxy=self._pick_proxy(), stop_event=self._stop_event, name=acc["email"],
+            extra_notes=f"team={acc.get('team_profile') or ''} role={acc.get('team_role') or ''}".strip(),
+            account=acc,
         )
-
-        existing_sub2_id = str(acc.get("sub2_account_id") or "").strip()
-        if existing_sub2_id and (not oauth.access_token or not oauth.refresh_token):
-            raise ProtocolError("缺少 OAuth Token，无法覆写 Sub2API 账号", code="missing_oauth", retryable=False)
-
-        # Existing credentials must use the identity-aware push path. A failed lookup
-        # or update must never fall through to a callback that creates another account.
-        if oauth.access_token and oauth.refresh_token:
-            created = client.push_oauth_result(
-                oauth,
-                existing_account_id=existing_sub2_id,
-                name=email,
-                extra_notes=f"team={acc.get('team_profile') or ''} role={acc.get('team_role') or ''}".strip(),
-            )
-            sub2_id = str(created.get("id") or "")
-            self.db.update_fields(account_id, sub2_account_id=sub2_id, sub2_status="active", sub2_error="")
-            self.db.append_log(account_id, created.get("message") or f"已直接入池 Sub2API #{sub2_id}", stage="已推Sub2")
-            return
-
-        if not email or not password or not totp:
-            raise ProtocolError("缺少账密2FA，无法走 Sub2API 授权回调入池", code="missing_material", retryable=False)
-
-        auth_info = client.generate_auth_url()
-
-        def _get_cb(proxy: str):
-            return self._callback_runner(
-                email=email,
-                password=password,
-                totp_secret=totp,
-                authorize_url=auth_info["auth_url"],
-                expected_state=auth_info.get("state") or "",
-                expected_redirect_uri=auth_info.get("redirect_uri") or "http://localhost:1455/auth/callback",
-                proxy=proxy,
-                target_workspace_id=team_wid,
-                stage_cb=lambda st: self.db.update_fields(account_id, stage=st),
-                log=lambda m: self.db.append_log(account_id, m, stage="推Sub2回调", proxy=proxy),
-                cancel_event=self._stop_event,
-            )
-
-        cb_url, _ = self._run_with_proxy_retry(account_id, "Sub2回调", _get_cb, retry_limit=retry_limit)
-        created = client.submit_oauth_callback(
-            callback_url=cb_url,
-            session_id=auth_info.get("session_id") or "",
-            state=auth_info.get("state") or "",
-            redirect_uri=auth_info.get("redirect_uri") or "",
-            name=email,
-            log=lambda m: self.db.append_log(account_id, m, stage="推Sub2上传"),
-        )
-        sub2_id = str(created.get("id") or "")
-        self.db.update_fields(account_id, sub2_account_id=sub2_id, sub2_status="active", sub2_error="")
-        self.db.append_log(account_id, f"Sub2API 回调入池成功 #{sub2_id}", stage="已推Sub2")
+        self.db.append_log(account_id, created.get("message") or f"已直接入池 Sub2API #{created['id']}", stage="已推Sub2")
 
     def _mutual_fill_discovered_workspaces(self, account_id: str, acc: dict[str, Any]) -> None:
         if not self.settings.get_bool("AUTO_CROSS_JOIN", True):
@@ -952,6 +1064,8 @@ class TeamBatchScheduler:
                 return False
 
     def _handle_fatal_failure(self, account_id: str, exc: Exception) -> None:
+        if getattr(exc, "sub2_push_failed", False):
+            return
         from .matrix_engine import MatrixEngine, _is_fatal_account_error
 
         is_abn, is_dead = _is_fatal_account_error(exc)

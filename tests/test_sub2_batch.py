@@ -144,6 +144,7 @@ def test_workspace_filter_is_applied_to_selected_accounts(job):
 
 
 def test_large_batch_has_no_20_or_100_item_limit_and_counts_every_error(job):
+    job.db.import_lines("\n".join(f"m{i}@example.test----password----JBSWY3DPEHPK3PXP" for i in range(125)))
     ids = [job.db.upsert_seat_credential(f"m{i}@example.test", "space-many", seat_status="active", plan_type="team",
                                        access_token="a", refresh_token="r") for i in range(125)]
     def fail(oauth, **kw):

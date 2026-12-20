@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from src import sub2_bridge, webapp
+from src import scheduler, sub2_bridge, webapp
 from src.config import load_settings
 from src.db import AccountDB
 from src.matrix_engine import MatrixEngine
@@ -136,7 +136,11 @@ def push_context(tmp_path, monkeypatch):
         seat_status="active", plan_type="team", sub2_account_id="648", sub2_status="active")
     other = db.upsert_seat_credential("other@example.test", "space-b", access_token="other-access", refresh_token="other-refresh",
         seat_status="active", plan_type="team", sub2_account_id="700", sub2_status="active")
-    engine = MatrixEngine(settings, db)
+    def quota(**kwargs):
+        return {"ok": True, "plan_type": "team", "allowed": True,
+                "primary": {"remaining_percent": 90}, "secondary": {"remaining_percent": 80}}
+    monkeypatch.setattr(scheduler, "query_codex_quota", quota)
+    engine = MatrixEngine(settings, db, quota_fn=quota)
     yield SimpleNamespace(settings=settings, db=db, account=account, seat_id=seat_id, other=other, engine=engine)
     db.close()
 
@@ -330,6 +334,7 @@ def test_concurrent_clients_create_identity_once_then_update(oauth):
 def test_account_push_failure_cannot_fall_back_to_callback_creation(push_context, status):
     ctx = push_context
     ctx.db.update_fields(ctx.account["id"], sub2_account_id="")
+    ctx.db.upsert_seat_credential(ctx.account["email"], "space-a", sub2_account_id="")
     client, http = client_for([("GET", LIST, status, {"message": "lookup failed"})])
     scheduler = TeamBatchScheduler(ctx.settings, ctx.db, sub2_client_factory=lambda cfg: client)
     with pytest.raises(ProtocolError) as caught:

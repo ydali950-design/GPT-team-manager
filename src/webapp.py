@@ -58,11 +58,10 @@ from .db import AccountDB, utc_now
 from .matrix_engine import MatrixEngine
 from .rebind_service import remaining_seconds
 from .reconciler import SeatReconciler
-from .scheduler import TeamBatchScheduler
+from .scheduler import TeamBatchScheduler, push_seat_to_sub2
 from .sms_bridge import SmsReceiverClient
 from .sub2_bridge import Sub2ApiClient, build_codex_auth_bundle, build_sub2api_export_payload, parse_group_ids, safe_sub2_error
 from .sub2_healer import Sub2Healer
-from teamctl.vendor.oauth_protocol import CodexOAuthResult
 from .team_bridge import (
     build_workspaces_summary,
     delete_mothers,
@@ -1835,7 +1834,7 @@ def create_app(
                                and r.get("access_token") and r.get("refresh_token") for r in seats):
                         account_skips.append(f"{acc['email']}: 当前范围内没有有效的付费空间 OAuth 凭证")
             else:
-                rows = (store.list_seat_credentials_by_ids(ids, include_secrets=True) if ids else
+                rows = (store.list_seat_credentials_by_ids(ids, include_secrets=True) if "ids" in body else
                         store.list_seat_credentials(workspace_id=ws, limit=None, include_secrets=True))
             targets, skipped_details = [], []
             for row in rows:
@@ -1887,25 +1886,17 @@ def create_app(
                         result["processed"] += 1
                         publish_progress()
                         continue
-                    oauth = CodexOAuthResult(
-                        email=r["email"], access_token=r["access_token"], refresh_token=r["refresh_token"],
-                        id_token=r.get("id_token") or "", account_id=r["workspace_id"],
-                        plan_type=r.get("plan_type") or "team", expires_at=r.get("expires_at") or "",
-                        last_refresh=r.get("last_refresh") or "",
-                    )
                     try:
-                        res = client.push_oauth_result(oauth, existing_account_id=str(r.get("sub2_account_id") or ""),
-                                                       name=f"{r['email']} ({r['workspace_id'][:8]})")
-                        if store.get_seat_credential(r["id"]):
-                            store.upsert_seat_credential(r["email"], r["workspace_id"], sub2_account_id=str(res["id"]),
-                                                         sub2_status="active", sub2_error="")
+                        push_seat_to_sub2(
+                            store, settings, cfg, client, r, quota_fn=matrix._quota_fn,
+                            proxy=matrix._pick_proxy(), stop_event=matrix._stop_event,
+                            name=f"{r['email']} ({r['workspace_id'][:8]})",
+                        )
                         result["pushed"] += 1
                     except Exception as exc:
                         if getattr(exc, "code", "") == "sub2_cancelled":
                             break
-                        error = safe_sub2_error(exc, secrets=[oauth.access_token, oauth.refresh_token, oauth.id_token, cfg.api_key])
-                        if store.get_seat_credential(r["id"]):
-                            store.upsert_seat_credential(r["email"], r["workspace_id"], sub2_status="error", sub2_error=error[:240])
+                        error = safe_sub2_error(exc, secrets=[r["access_token"], r["refresh_token"], r["id_token"], cfg.api_key])
                         result["failed"] += 1
                         result["errors"].append(f"{r['email']} ({r['workspace_id'][:8]}): {error}")
                     result["processed"] += 1
