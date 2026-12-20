@@ -19,6 +19,7 @@ from .db import utc_now, heal_credential_hash
 from .sub2_bridge import Sub2ApiClient, classify_sub2_account, safe_sub2_error
 from .team_bridge import read_workspace_members_for_mapping
 from .plus_service import PlusService
+from .sub2_quota import measure_oauth_for_push
 
 
 REPAIR_STATES = {"needs_relogin", "pending_apply", "pending_verification"}
@@ -679,6 +680,16 @@ class Sub2Healer:
                     access_token=seat["access_token"], refresh_token=seat["refresh_token"],
                     id_token=seat.get("id_token") or "", plan_type=seat.get("plan_type") or "team",
                     expires_at=seat.get("expires_at") or "", last_refresh=seat.get("last_refresh") or "")
+                oauth, quota = measure_oauth_for_push(oauth, quota_fn=self.matrix._quota_fn,
+                    proxy=self.scheduler._pick_proxy(), cancel_event=self._stop_event)
+                if not eligible():
+                    return "skipped"
+                seat = self.db.save_seat_push_quota(seat, quota)
+                if seat is None:
+                    return "skipped"
+                remote = self._read_remote(client, cfg)
+                if not eligible():
+                    return "skipped"
                 result = client.push_missing_oauth_result(oauth, name=f"{seat['email']} ({seat['workspace_id'][:8]})",
                                                          before_create=eligible)
                 sid = str(result.get("id") or "")
@@ -899,6 +910,24 @@ class Sub2Healer:
             if self._cancelled(cfg):
                 return "skipped"
             if phase == "pending_apply":
+                # Save fresh tokens first, so a quota outage can resume without another login.
+                oauth = CodexOAuthResult(email=seat["email"], account_id=seat["workspace_id"],
+                    access_token=seat["access_token"], refresh_token=seat["refresh_token"], id_token=seat["id_token"],
+                    plan_type=seat["plan_type"], expires_at=seat["expires_at"], last_refresh=seat["last_refresh"])
+                oauth, quota = measure_oauth_for_push(oauth, quota_fn=self.matrix._quota_fn,
+                    proxy=self.scheduler._pick_proxy(), expected_plan="plus" if account.get("_plus_pool") else "team",
+                    cancel_event=self._stop_event)
+                if self._cancelled(cfg):
+                    return "skipped"
+                if account.get("_plus_pool"):
+                    seat = self.plus.store.update(seat["id"], seat["revision"], quota_json=json.dumps(quota, ensure_ascii=False))
+                else:
+                    seat = self.db.save_seat_push_quota(seat, quota, source=source, remote_id=sid)
+                if seat is None:
+                    raise ProtocolError("测额度期间本地凭证已改变，停止回写", code="identity_mismatch", retryable=False)
+                measured_seat = seat
+                if record.get("recovery_code"):
+                    record["recovery_credential_hash"] = heal_credential_hash(seat)
                 # Revalidate identity immediately before the only remote credential mutation.
                 current_remote = self._fresh_identity(client, cfg, sid, record)
                 detail = client.get_account(sid)
@@ -911,6 +940,10 @@ class Sub2Healer:
                 if blocked:
                     self.db.save_sub2_heal_record(source, sid, state=blocked, message=_BLOCK_MESSAGES[blocked])
                     return "skipped"
+                if (heal_credential_hash(seat) != heal_credential_hash(measured_seat)
+                        or seat["sub2_account_id"] != measured_seat["sub2_account_id"]
+                        or (account.get("_plus_pool") and seat["revision"] != measured_seat["revision"])):
+                    raise ProtocolError("测额度后凭证或映射已改变，停止回写", code="identity_mismatch", retryable=False)
                 if record.get("recovery_code") == "token_revoked" and not account.get("_plus_pool"):
                     current_row = next(r for r in current_remote if r["remote_id"] == sid)
                     if (not confirmed["plus_identity_valid"] or not current_row["plus_identity_valid"]
@@ -923,9 +956,6 @@ class Sub2Healer:
                     return "skipped"
                 if self._cancelled(cfg):
                     return "skipped"
-                oauth = CodexOAuthResult(email=seat["email"], account_id=seat["workspace_id"],
-                    access_token=seat["access_token"], refresh_token=seat["refresh_token"], id_token=seat["id_token"],
-                    plan_type=seat["plan_type"], expires_at=seat["expires_at"], last_refresh=seat["last_refresh"])
                 if account.get("_plus_pool"):
                     self.plus.validate_oauth(account, oauth, record["workspace_id"])
                 applied = client.apply_oauth_credentials(sid, oauth, sync_groups=False)
@@ -974,6 +1004,13 @@ class Sub2Healer:
         except Exception as exc:
             self._check_admin_error(exc)
             code = getattr(exc, "code", "")
+            if code == "token_revoked" and phase == "pending_apply" and not account.get("_plus_pool"):
+                attempts = record.get("recovery_attempts", 0)
+                state = "needs_relogin" if attempts < 2 else "pending_apply"
+                self.db.save_sub2_heal_record(source, sid, state=state, recovery_code="token_revoked",
+                    recovery_attempts=attempts, recovery_credential_hash=heal_credential_hash(seat),
+                    next_attempt_at=self._clock() + 900, message="推送前测额度确认凭证撤销：" + self._safe(exc, cfg, seat, oauth))
+                return "failed"
             if code == "sub2_account_not_found":
                 state = "remote_deleted"
             elif code in _BLOCK_MESSAGES:

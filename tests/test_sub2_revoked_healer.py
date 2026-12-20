@@ -72,12 +72,14 @@ def test_team_revocation_orders_login_readonly_probe_harvest_apply_test(revoked)
         return oauth(access_token='login-' + str(len(order)))
     c.healer._oauth_fetcher.side_effect = login
     c.healer._workspace_probe.side_effect = lambda **kwargs: order.append('probe') or dict(email=EMAIL, workspace_id=kwargs['workspace_id'])
+    c.healer.matrix._quota_fn.side_effect = lambda **kwargs: order.append('quota') or dict(ok=True, plan_type='business')
     c.fake.after_apply = lambda: order.append('apply')
     old_test = c.fake.test_account
     c.fake.test_account = lambda *args, **kwargs: order.append('test') or old_test(*args, **kwargs)
     assert run(c)['succeeded'] == 1
-    assert order == ['login', 'probe', 'login', 'apply', 'test']
+    assert order == ['login', 'probe', 'login', 'quota', 'apply', 'test']
     assert c.fake.applied[0][1].access_token == 'login-3'
+    assert c.fake.applied[0][1].plan_type == 'business'
     c.healer._token_refresher.assert_not_called()
     c.healer.scheduler._sms_client_factory.assert_not_called()
     assert c.fake.rows[0]['schedulable'] is False and c.fake.rows[0]['group_ids'] == [7]

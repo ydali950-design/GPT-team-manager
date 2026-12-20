@@ -1783,9 +1783,11 @@ def query_codex_quota(
             resp = sess.get(USAGE_URL, **kwargs)
             status = int(resp.status_code or 0)
             if status != 200:
+                from .sub2_bridge import explicit_token_revoked
+                revoked = status == 401 and explicit_token_revoked(resp.text or "")
                 raise ProtocolError(
                     f"Codex 额度接口返回 HTTP {status}: {(resp.text or '')[:180]}",
-                    code=f"quota_http_{status}",
+                    code="token_revoked" if revoked else f"quota_http_{status}",
                     status=status,
                     retryable=status in {403, 408, 425, 429, 500, 502, 503, 504},
                 )

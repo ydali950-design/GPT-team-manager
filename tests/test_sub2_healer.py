@@ -86,6 +86,7 @@ def case(tmp_path, monkeypatch):
     healer._client_factory = lambda cfg: fake
     healer._token_refresher = Mock(return_value=oauth())
     healer._oauth_fetcher = Mock(return_value=oauth())
+    healer.matrix._quota_fn = Mock(return_value={"ok": True, "plan_type": "team", "primary": {"remaining_percent": 80}})
     clock = SimpleNamespace(now=10000.0)
     healer._clock = lambda: clock.now
     yield SimpleNamespace(settings=settings, db=db, aid=aid, cid=cid, app=app, client=app.test_client(),
