@@ -812,6 +812,8 @@ class Sub2Healer:
                                              message=self._safe(row["error"], cfg, detail, account, seat))
                 return "skipped"
             revoked_recovery = record.get("recovery_code") == "token_revoked" and not account.get("_plus_pool")
+            if revoked_recovery and (not row["plus_identity_valid"] or seat["id"] != record["cred_id"]):
+                raise ProtocolError("撤销修复的账号或空间身份已改变", code="identity_mismatch", retryable=False)
             if phase == "needs_relogin" and row["health"] != "needs_relogin" and not revoked_recovery:
                 self.db.save_sub2_heal_record(source, sid, state=row["health"], message="远端状态已变化，已跳过重登")
                 return "skipped"
@@ -879,6 +881,11 @@ class Sub2Healer:
                 if blocked:
                     self.db.save_sub2_heal_record(source, sid, state=blocked, message=_BLOCK_MESSAGES[blocked])
                     return "skipped"
+                if record.get("recovery_code") == "token_revoked" and not account.get("_plus_pool"):
+                    current_row = next(r for r in current_remote if r["remote_id"] == sid)
+                    if (not confirmed["plus_identity_valid"] or not current_row["plus_identity_valid"]
+                            or seat["id"] != record["cred_id"]):
+                        raise ProtocolError("回写前撤销修复身份已改变", code="identity_mismatch", retryable=False)
                 if confirmed["health"] in {"rate_limited", "deactivated"}:
                     self.db.save_sub2_heal_record(source, sid, state="pending_apply", next_attempt_at=self._clock() + 900,
                         message="回写暂停：" + self._safe(confirmed["error"], cfg, *details, account, seat))

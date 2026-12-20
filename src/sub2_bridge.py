@@ -525,7 +525,7 @@ class Sub2ApiClient:
         )
         completed = False
         malformed = False
-        failure = ""
+        failures: list[str] = []
         revoked = False
         data_lines: list[str] = []
 
@@ -557,14 +557,15 @@ class Sub2ApiClient:
                 if event.get("type") == "error" or (
                     event.get("type") == "test_complete" and event.get("success") is False
                 ):
-                    failure = failure or str(event.get("error") or event.get("message") or "Sub2API 验活失败")
+                    failures.append(str(event.get("error") or event.get("message") or "Sub2API 验活失败"))
                     revoked = revoked or explicit_token_revoked(event.get("error")) or explicit_token_revoked(event.get("message"))
                 elif event.get("type") == "test_complete":
                     if event.get("success") is True:
                         completed = True
                     else:
                         malformed = True
-        if failure:
+        if failures:
+            failure = " | ".join(failures)
             message = safe_sub2_error(failure, secrets=[self.cfg.api_key, *extra_secrets])
             health = classify_sub2_account({"status": "error", "error_message": failure})["health"]
             result = {"ok": False, "health": health, "message": message}

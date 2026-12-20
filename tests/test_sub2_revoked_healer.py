@@ -51,6 +51,16 @@ def test_revocation_does_not_override_limits_or_deactivation(field, value):
     assert 'auth_error_code' not in row
 
 
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('error,health', [('429', 'rate_limited'), ('account_deactivated', 'deactivated')])
+def test_all_verification_errors_are_checked_before_revocation(reverse, error, health):
+    events = [{'type': 'error', 'error': REVOKED}, {'type': 'error', 'error': error}]
+    client, _ = client_for((200, sse(*(events[::-1] if reverse else events))))
+    result = client.test_account('648')
+    assert result['ok'] is False and result['health'] == health
+    assert 'auth_error_code' not in result
+
+
 def test_team_revocation_orders_login_readonly_probe_harvest_apply_test(revoked):
     c = revoked
     order = []
@@ -211,6 +221,31 @@ def test_conflicting_remote_account_ids_never_login(revoked):
     assert run(c)['failed'] == 1
     assert not c.fake.applied
     c.healer._oauth_fetcher.assert_not_called()
+
+
+def test_conflicting_remote_ids_after_final_login_never_push(revoked):
+    c = revoked
+    calls = []
+    def login(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 2:
+            c.fake.rows[0]['credentials']['account_id'] = 'different-space'
+        return oauth()
+    c.healer._oauth_fetcher.side_effect = login
+    assert run(c)['failed'] == 1
+    assert not c.fake.applied and state(c)['state'] == 'identity_mismatch'
+
+
+def test_pending_apply_rechecks_both_remote_id_fields(revoked):
+    c = revoked
+    c.fake.apply_error = TimeoutError('apply timeout')
+    assert run(c)['failed'] == 1 and state(c)['state'] == 'pending_apply'
+    c.fake.apply_error = None
+    c.fake.rows[0]['credentials']['account_id'] = 'different-space'
+    c.clock.now += 901
+    applied = len(c.fake.applied)
+    assert run(c)['failed'] == 1
+    assert len(c.fake.applied) == applied and state(c)['state'] == 'identity_mismatch'
 
 
 def test_multi_space_account_never_enters_revoked_flow(revoked):
