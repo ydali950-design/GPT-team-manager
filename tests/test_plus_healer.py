@@ -137,3 +137,12 @@ def test_conflicting_remote_account_id_fields_never_apply(plus):
     assert run(plus, "heal")["succeeded"] == 0
     assert record(plus)["state"] == "identity_mismatch"
     assert not plus.fake.applied
+
+
+def test_malformed_existing_team_identity_blocks_plus_healing(plus):
+    plus.db.import_lines(EMAIL + "----test-password----JBSWY3DPEHPK3PXP")
+    account = plus.db.get_account_by_email(EMAIL)
+    plus.db.update_fields(account["id"], discovered_workspaces='{}')
+    assert run(plus, "heal")["succeeded"] == 0
+    assert record(plus)["state"] == "identity_mismatch"
+    assert not plus.fake.applied

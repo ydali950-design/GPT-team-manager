@@ -65,6 +65,14 @@ class PlusService:
             return "locally_deleted", account, account
         if row["email"] in multi:
             return "multi_workspace", account, account
+        team = self.healer.db.get_account_by_email(row["email"], include_logs=False)
+        if team:
+            try:
+                known = json.loads(team.get("discovered_workspaces") or "[]")
+                if not isinstance(known, list) or any(not isinstance(wid, str) for wid in known):
+                    raise ValueError()
+            except (TypeError, ValueError):
+                return "identity_mismatch", account, account
         wid, sid = row["workspace_id"], row["remote_id"]
         if (not wid or not row.get("plus_identity_valid") or row.get("plan_type") != "plus"
                 or account["plan_type"] not in {"", "plus"}
