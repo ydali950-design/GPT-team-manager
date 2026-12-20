@@ -342,6 +342,26 @@ def _extract_error_code(body: str) -> str:
     return str(payload.get("code") or payload.get("error_code") or "")
 
 
+def _has_token_revoked_error(body: str) -> bool:
+    """Accept only exact error.code from JSON with no duplicate object keys."""
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError("Duplicate JSON key")
+            fields[key] = value
+        return fields
+
+    try:
+        payload = json.loads(body, object_pairs_hook=unique_fields)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    return isinstance(error, dict) and error.get("code") == "token_revoked"
+
+
 def _json_of(resp: Any) -> dict[str, Any]:
     try:
         data = resp.json()
@@ -1232,11 +1252,13 @@ def refresh_oauth_token(
         resp = ps.post(CODEX_TOKEN_URL, headers=headers, data=urlencode(data))
         status = int(getattr(resp, "status_code", 0) or 0)
         if status in (400, 401, 403):
-            err_code = _extract_error_code(str(getattr(resp, "text", "") or ""))
+            body = str(getattr(resp, "text", "") or "")
+            err_code = _extract_error_code(body)
             if err_code in {"invalid_grant", "refresh_token_expired", "token_revoked", "invalid_token"}:
                 raise ProtocolError(
                     f"refresh_token 已失效 ({err_code})，请重新执行 OAuth 登录",
-                    code="refresh_token_invalid",
+                    code=("token_revoked" if err_code == "token_revoked" and _has_token_revoked_error(body)
+                          else "refresh_token_invalid"),
                     status=status,
                     retryable=False,
                 )
