@@ -1089,15 +1089,16 @@
     setProperty($("#healerNotice"), "hidden", !state.healerLoading && !mappingSummary && !state.healerNotice);
     if (h && !state.healerConfigDirty && state.healerAction !== "config") {
       setProperty($("#healerEnabled"), "checked", h.enabled === true);
+      setProperty($("#healerEnableScheduling"), "checked", h.enable_scheduling === true);
       setProperty($("#healerInterval"), "value", String(h.interval_seconds));
       setProperty($("#healerConcurrency"), "value", String(h.concurrency));
     }
-    for (const id of ["healerEnabled", "healerInterval", "healerConcurrency"]) {
+    for (const id of ["healerEnabled", "healerEnableScheduling", "healerInterval", "healerConcurrency"]) {
       setProperty($(`#${id}`), "disabled", !h || state.healerAction === "config");
     }
-    setProperty($("#healerConfigHint"), "textContent", state.healerConfigDirty ? "配置未保存" : "自动巡检默认关闭，保存后生效");
+    setProperty($("#healerConfigHint"), "textContent", state.healerConfigDirty ? "配置未保存" : "自动巡检与自愈后启用调度均默认关闭，保存后生效");
     setProperty($("#btnHealerSave"), "disabled", !h || !state.healerConfigDirty || Boolean(state.healerAction));
-    setProperty($("#btnHealerSave"), "textContent", state.healerAction === "config" ? "保存中…" : "保存巡检配置");
+    setProperty($("#btnHealerSave"), "textContent", state.healerAction === "config" ? "保存中…" : "保存自愈配置");
     setProperty($("#btnHealerRefresh"), "disabled", state.healerLoading || Boolean(state.healerAction));
     setProperty($("#btnHealerSync"), "disabled", !h || busy || state.healerLoading);
     setProperty($("#btnHealerSync"), "textContent", state.healerAction === "sync" ? "提交中…" : "同步诊断");
@@ -1149,7 +1150,7 @@
         <td><div class="email-text">${esc(r.email || "未提供邮箱")}</div><div class="muted-note">远端 ID ${esc(r.remote_id)}</div></td>
         <td class="healer-workspace">${esc(r.workspace_id || "—")}</td>
         <td><span class="pill ${mapping ? (allowed ? "warn" : "muted") : r.state === "healthy" ? "ok" : allowed ? "warn" : "muted"}">${esc(mapping ? (allowed ? "可修复映射" : "跳过") : healerStates.get(r.state) || r.state)}</span><div class="healer-reason">${esc(reason)}</div></td>
-        <td><div>${r.schedulable ? "可调度" : "已停用 · 保持停用"}</div><div class="muted-note">${esc(cooldown)}</div></td>
+        <td><div>${r.schedulable ? "可调度" : "已停用"}</div><div class="muted-note">${esc(cooldown)}</div></td>
         <td class="muted-note">${esc(fmtTs(r.last_healed_at))}</td>
       </tr>`];
     }), `<tr><td colspan="6" class="empty-cell">${state.healerLoading ? "正在读取诊断记录…" : state.healerRecords.length
@@ -1242,7 +1243,7 @@
       if (action === "repair-mappings") state.healerSelectedIds.clear();
       if (action === "push-missing") state.healerMissingSelectedIds.clear();
       if (action === "config") state.healerConfigDirty = false;
-      state.healerNotice = action === "config" ? "巡检配置已保存" : action === "stop"
+      state.healerNotice = action === "config" ? "自愈配置已保存" : action === "stop"
         ? "已请求停止；开启自动巡检时，后续仍会按间隔运行" : action === "sync" ? "同步诊断已启动"
         : action === "push-missing" ? "已选本地凭证补推已启动" : action === "repair-mappings" ? "已选映射开始实时核验" : "已选账号自愈已启动";
     } catch (err) {
@@ -1331,7 +1332,7 @@
       state.healerMissingSelectedIds = e.target.checked ? healerMissingRecordView().selectable : new Set();
       renderSub2Healer();
     });
-    for (const id of ["healerEnabled", "healerInterval", "healerConcurrency"]) {
+    for (const id of ["healerEnabled", "healerEnableScheduling", "healerInterval", "healerConcurrency"]) {
       for (const event of ["input", "change"]) $(`#${id}`)?.addEventListener(event, () => {
         state.healerConfigDirty = true;
         renderSub2Healer();
@@ -1347,7 +1348,8 @@
         renderSub2Healer();
         return;
       }
-      return submitHealerAction("config", { enabled: $("#healerEnabled").checked, interval_seconds, concurrency });
+      return submitHealerAction("config", { enabled: $("#healerEnabled").checked,
+        enable_scheduling: $("#healerEnableScheduling").checked, interval_seconds, concurrency });
     });
     document.addEventListener("visibilitychange", () => {
       renderSub2Healer();

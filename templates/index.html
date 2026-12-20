@@ -398,15 +398,16 @@
     <section id="tab-healer" class="tab-panel" aria-label="Sub2 自愈">
       <div class="card healer-card">
         <div class="healer-head">
-          <div><h2>Sub2 自愈</h2><p class="muted-note">同步远端诊断后勾选异常账号。正常账号不自愈；同邮箱多空间，跳过自愈；远端停用状态保持不变。</p></div>
+          <div><h2>Sub2 自愈</h2><p class="muted-note">同步远端诊断后勾选异常账号。正常账号不自愈；同邮箱多空间，跳过自愈。启用调度默认关闭；开启并保存后，仅在 Team / Plus 手动自愈或自动巡检自愈测试成功后启用调度，正常、跳过或失败的账号不会启用。</p></div>
           <span id="healerStatus" class="pill muted" role="status">正在读取状态</span>
         </div>
         <form id="healerConfigForm" class="healer-config">
           <label class="inline-check"><input id="healerEnabled" type="checkbox" disabled> 自动巡检并自愈</label>
+          <label class="inline-check"><input id="healerEnableScheduling" type="checkbox" disabled> 自愈成功后启用调度</label>
           <label class="healer-field" for="healerInterval">间隔（秒）<input id="healerInterval" type="number" min="60" max="3600" step="1" value="300" required disabled></label>
           <label class="healer-field" for="healerConcurrency">并发<input id="healerConcurrency" type="number" min="1" max="8" step="1" value="3" required disabled></label>
-          <button id="btnHealerSave" class="btn sm" type="submit" disabled>保存巡检配置</button>
-          <span id="healerConfigHint" class="muted-note">自动巡检默认关闭，保存后生效</span>
+          <button id="btnHealerSave" class="btn sm" type="submit" disabled>保存自愈配置</button>
+          <span id="healerConfigHint" class="muted-note">自动巡检与自愈后启用调度均默认关闭，保存后生效</span>
         </form>
         <div class="view-switch healer-view-switch" role="group" aria-label="Sub2 账号视图">
           <button id="btnHealerRemoteView" class="pill filter active" type="button" aria-pressed="true">远端诊断</button>

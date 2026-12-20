@@ -18,7 +18,7 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 function status(overrides = {}) {
   return { active: false, phase: "idle", total: 0, processed: 0, succeeded: 0, failed: 0, skipped: 0,
-    last_error: "", last_run_at: "", enabled: false, interval_seconds: 300, concurrency: 3, ...overrides };
+    last_error: "", last_run_at: "", enabled: false, enable_scheduling: false, interval_seconds: 300, concurrency: 3, ...overrides };
 }
 
 function record(remote_id, overrides = {}) {
@@ -113,15 +113,23 @@ function harness() {
   };
 }
 
-test("healer tab is lazy, patrol defaults off, and workbench cross-space / auto-push options are preserved", async () => {
+test("healer tab is lazy, patrol and scheduling default off, and workbench options are preserved", async () => {
   const h = harness();
   assert.equal(h.get("#healerEnabled").checked, false);
+  assert.equal(h.get("#healerEnableScheduling").checked, false);
+  assert.equal(h.get("#healerEnableScheduling").disabled, true);
+  assert.equal(h.get("#healerEnableScheduling").parentNode.textContent.trim(), "自愈成功后启用调度");
   assert.equal(h.get("#chkAllowCrossJoin").checked, false);
   assert.equal(h.get("#chkAutoSub2").checked, true);
   h.push(status());
   h.push(status({ active: true, phase: "syncing" }));
   assert.equal(h.requests("/api/sub2/healer").length, 0);
   await h.open();
+  assert.equal(h.get("#healerEnableScheduling").checked, false);
+  assert.equal(h.get("#healerEnableScheduling").disabled, false);
+  assert.match(h.get("#healerConfigHint").textContent, /默认关闭.*保存后生效/);
+  assert.match(h.get("#tab-healer").textContent, /仅在.*自愈测试成功后启用调度/);
+  assert.match(h.get("#tab-healer").textContent, /正常、跳过或失败的账号不会启用/);
   assert.equal(h.get("#tab-healer").classList.contains("active"), true);
   assert.equal(h.get("#tab-workbench").classList.contains("active"), false);
   assert.match(h.get("#healerTbody").textContent, /暂无诊断记录/);
@@ -147,7 +155,8 @@ test("record eligibility blocks healthy, cooldown, invalid IDs and every row of 
   }
   assert.match(h.get("#healerTbody").textContent, /同邮箱多空间，跳过自愈/);
   assert.match(h.get("#healerTbody").textContent, /冷却至/);
-  assert.match(h.get("#healerTbody").textContent, /已停用 · 保持停用/);
+  assert.match(h.get("#healerTbody").textContent, /已停用/);
+  assert.doesNotMatch(h.get("#tab-healer").textContent, /保持停用|远端停用状态保持不变/);
   assert.match(h.get("#healerSelection").textContent, /可自愈 3 条 · 已选 0 条/);
   await h.fire("#healerSelectAll", "change", { checked: true });
   assert.match(h.get("#healerSelection").textContent, /已选 3 条/);
@@ -243,6 +252,7 @@ test("dirty patrol form survives SSE, refresh and tab switches; save uses only t
   const h = harness();
   await h.open();
   await h.fire("#healerEnabled", "change", { checked: true });
+  await h.fire("#healerEnableScheduling", "change", { checked: true });
   await h.fire("#healerInterval", "input", { value: "600" });
   await h.fire("#healerConcurrency", "input", { value: "8" });
   const changed = status({ processed: 1 });
@@ -254,25 +264,120 @@ test("dirty patrol form survives SSE, refresh and tab switches; save uses only t
   h.respond("/api/sub2/healer", snapshot([], changed));
   await tick();
   assert.equal(h.get("#healerEnabled").checked, true);
+  assert.equal(h.get("#healerEnableScheduling").checked, true);
   assert.equal(h.get("#healerInterval").value, "600");
   assert.equal(h.get("#healerConcurrency").value, "8");
   assert.match(h.get("#healerConfigHint").textContent, /未保存/);
   const save = h.fire("#healerConfigForm", "submit");
   const req = h.requests("/api/sub2/healer/config")[0];
-  assert.deepEqual(JSON.parse(req.init.body), { enabled: true, interval_seconds: 600, concurrency: 8 });
+  assert.deepEqual(JSON.parse(req.init.body), { enabled: true, enable_scheduling: true, interval_seconds: 600, concurrency: 8 });
   assert.equal(h.get("#healerInterval").disabled, true);
-  const saved = status({ enabled: true, interval_seconds: 600, concurrency: 8 });
+  assert.equal(h.get("#healerEnableScheduling").disabled, true);
+  const saved = status({ enabled: true, enable_scheduling: true, interval_seconds: 600, concurrency: 8 });
   h.respond(req.url, { ok: true, healer: saved });
   await save;
   h.respond("/api/sub2/healer", snapshot([], saved));
   await tick();
   assert.doesNotMatch(h.get("#healerConfigHint").textContent, /未保存/);
   assert.equal(h.get("#healerInterval").disabled, false);
+  assert.equal(h.get("#healerEnableScheduling").disabled, false);
   assert.equal(h.get("#chkAllowCrossJoin").checked, false);
   assert.equal(h.get("#chkAutoSub2").checked, true);
   assert.equal(h.requests("/api/settings").length, 1, "no settings mutation");
   assert.equal(h.storage.size, 0);
 });
+
+test("scheduling hydrates from GET status and follows clean SSE settings without a config write", async () => {
+  const h = harness();
+  await h.fire('[data-tab="healer"]');
+  const saved = status({ enable_scheduling: true });
+  h.respond("/api/sub2/healer", snapshot([], saved));
+  await tick();
+  assert.equal(h.get("#healerEnableScheduling").checked, true);
+  for (const enable_scheduling of [false, true]) {
+    const changed = status({ enable_scheduling });
+    h.push(changed);
+    assert.equal(h.get("#healerEnableScheduling").checked, enable_scheduling);
+    h.respond("/api/sub2/healer", snapshot([], changed));
+    await tick();
+    assert.equal(h.get("#healerEnableScheduling").checked, enable_scheduling);
+    assert.equal(h.get("#btnHealerSave").disabled, true);
+    assert.doesNotMatch(h.get("#healerConfigHint").textContent, /未保存/);
+  }
+  assert.equal(h.requests("/api/sub2/healer/config").length, 0);
+  assert.equal(h.requests("/api/sub2/healer/run").length, 0);
+});
+
+for (const enable_scheduling of [true, false]) {
+  test(`scheduling-only draft ${enable_scheduling} survives SSE, submits a boolean and reloads saved settings`, async () => {
+    const h = harness();
+    await h.open([], status({ enable_scheduling: !enable_scheduling }));
+    await h.fire("#healerEnableScheduling", "change", { checked: enable_scheduling });
+    assert.equal(h.get("#btnHealerSave").disabled, false);
+    assert.match(h.get("#healerConfigHint").textContent, /未保存/);
+    const changed = status({ enable_scheduling: !enable_scheduling, processed: 1 });
+    h.push(changed);
+    assert.equal(h.get("#healerEnableScheduling").checked, enable_scheduling);
+    h.respond("/api/sub2/healer", snapshot([], changed));
+    await tick();
+    assert.equal(h.get("#healerEnableScheduling").checked, enable_scheduling);
+    const save = h.fire("#healerConfigForm", "submit");
+    const request = h.requests("/api/sub2/healer/config")[0];
+    assert.equal(request.init.method, "POST");
+    assert.deepEqual(JSON.parse(request.init.body), { enabled: false, enable_scheduling, interval_seconds: 300, concurrency: 3 });
+    assert.equal(h.get("#healerEnableScheduling").disabled, true);
+    await h.fire("#healerConfigForm", "submit");
+    assert.equal(h.requests("/api/sub2/healer/config").length, 1);
+    const saved = status({ enable_scheduling });
+    h.respond(request.url, { ok: true, healer: saved });
+    await save;
+    h.respond("/api/sub2/healer", snapshot([], saved));
+    await tick();
+    assert.equal(h.get("#healerEnableScheduling").checked, enable_scheduling);
+    assert.equal(h.get("#healerEnableScheduling").disabled, false);
+    assert.equal(h.get("#btnHealerSave").disabled, true);
+    assert.doesNotMatch(h.get("#healerConfigHint").textContent, /未保存/);
+    assert.equal(h.requests("/api/sub2/healer/run").length, 0);
+    const reloaded = harness();
+    await reloaded.open([], saved);
+    assert.equal(reloaded.get("#healerEnableScheduling").checked, enable_scheduling);
+    assert.equal(reloaded.get("#btnHealerSave").disabled, true);
+    assert.equal(reloaded.requests("/api/sub2/healer/config").length, 0);
+    assert.equal(h.storage.size, 0);
+    assert.equal(reloaded.storage.size, 0);
+  });
+
+  test(`failed scheduling save retains the ${enable_scheduling} draft through refresh and SSE for retry`, async () => {
+    const h = harness();
+    const saved = status({ enable_scheduling: !enable_scheduling });
+    await h.open([], saved);
+    await h.fire("#healerEnableScheduling", "input", { checked: enable_scheduling });
+    const save = h.fire("#healerConfigForm", "submit");
+    h.respond("/api/sub2/healer/config", { ok: false, error: "保存失败，请重试" }, 500);
+    await save;
+    h.respond("/api/sub2/healer", snapshot([], saved));
+    await tick();
+    const changed = { ...saved, processed: 1 };
+    h.push(changed);
+    h.respond("/api/sub2/healer", snapshot([], changed));
+    await tick();
+    assert.equal(h.get("#healerEnableScheduling").checked, enable_scheduling);
+    assert.equal(h.get("#healerEnableScheduling").disabled, false);
+    assert.equal(h.get("#btnHealerSave").disabled, false);
+    assert.match(h.get("#healerConfigHint").textContent, /未保存/);
+    assert.match(h.get("#healerError").textContent, /保存失败/);
+    const retry = h.fire("#healerConfigForm", "submit");
+    assert.equal(JSON.parse(h.requests("/api/sub2/healer/config").at(-1).init.body).enable_scheduling, enable_scheduling);
+    const retried = status({ enable_scheduling });
+    h.respond("/api/sub2/healer/config", { ok: true, healer: retried });
+    await retry;
+    h.respond("/api/sub2/healer", snapshot([], retried));
+    await tick();
+    assert.equal(h.get("#healerEnableScheduling").checked, enable_scheduling);
+    assert.equal(h.get("#btnHealerSave").disabled, true);
+    assert.doesNotMatch(h.get("#healerConfigHint").textContent, /未保存/);
+  });
+}
 
 test("config rejects empty, fractional and out-of-range integers without sending requests", async () => {
   const h = harness();
@@ -295,7 +400,7 @@ test("config accepts both integer boundaries and a failed save keeps the editabl
     await h.fire("#healerConcurrency", "input", { value: String(concurrency) });
     const save = h.fire("#healerConfigForm", "submit");
     const request = h.requests("/api/sub2/healer/config").at(-1);
-    assert.deepEqual(JSON.parse(request.init.body), { enabled: false, interval_seconds, concurrency });
+    assert.deepEqual(JSON.parse(request.init.body), { enabled: false, enable_scheduling: false, interval_seconds, concurrency });
     h.respond(request.url, { ok: false, error: "保存失败，请重试" }, 500);
     await save;
     h.respond("/api/sub2/healer", snapshot());
@@ -561,7 +666,8 @@ test("hidden multi-workspace rows still block their email in status, search and 
   assert.deepEqual(visibleHealerIds(h), []);
   await h.fire("#healerSearch", "input", { value: "" });
   assert.deepEqual(visibleHealerIds(h), ["3", "4"]);
-  assert.match(h.get("#healerTbody").textContent, /已停用 · 保持停用/);
+  assert.match(h.get("#healerTbody").textContent, /已停用/);
+  assert.doesNotMatch(h.get("#healerTbody").textContent, /保持停用/);
   await h.fire("#healerSelectAll", "change", { checked: true });
   assert.match(h.get("#healerSelection").textContent, /显示 2 \/ 总 5 条 · 当前可自愈 2 条 · 已选 2 条/);
 });
