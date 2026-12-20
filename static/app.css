@@ -289,6 +289,21 @@ code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size
 .spin-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); animation: pulse 1s infinite; }
 @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
 .table-wrap { overflow-x: auto; }
+/* Independent Plus pool; keep its controls scoped away from other tabs. */
+.plus-table { min-width: 1040px; }
+.plus-table th:first-child { width: 36px; }
+.plus-table td { max-width: 260px; overflow-wrap: anywhere; }
+.plus-table .pill { white-space: normal; }
+.plus-table-meta { gap: 10px; flex-wrap: wrap; }
+.plus-help { line-height: 1.65; overflow-wrap: anywhere; }
+.plus-detail { margin-top: 5px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.plus-edit-fields input, .plus-edit-fields textarea, #plusImportText {
+  width: 100%; padding: 9px 10px; border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--bg); color: var(--text); margin-bottom: 12px;
+}
+#tab-plus :focus-visible, #plusImportModal :focus-visible, #plusEditModal :focus-visible {
+  outline: 2px solid var(--primary); outline-offset: 2px;
+}
 .data-table { width: 100%; border-collapse: collapse; }
 .data-table th {
   text-align: left; padding: 10px 12px; font-size: 12px; font-weight: 600; color: var(--muted);

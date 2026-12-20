@@ -1779,6 +1779,7 @@
     // Tabs
     function switchTab(target) {
       state.activeTab = target;
+      window.PlusPool?.setVisible(target === "plus");
       if (target === "healer") state.healerNeedsRefresh = true;
       $$(".tab").forEach((b) => b.classList.toggle("active", b.getAttribute("data-tab") === target));
       $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${target}`));

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>GPT Team Manager · 全员 Owner 工作空间池 · Codex 凭证矩阵与额度工作台</title>
-  <link rel="stylesheet" href="/static/app.css?v=sub2_healer_mapping1">
+  <link rel="stylesheet" href="/static/app.css?v=plus_pool1">
 </head>
 <body>
   <header class="topbar">
@@ -17,6 +17,7 @@
     </div>
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="workbench">全员账号池</button>
+      <button class="tab" data-tab="plus">Plus 账号池</button>
       <button class="tab" data-tab="mothers">工作空间池 <span id="tabMotherCnt" class="nav-cnt">0</span></button>
       <button class="tab" data-tab="healer">Sub2 自愈</button>
       <button class="tab" data-tab="settings">自动引擎与配置</button>
@@ -251,6 +252,51 @@
             <tbody id="matrixTbody">
               <tr><td colspan="6" class="empty-cell">暂无矩阵凭证，请先点击「🚀 一键最大化凭证」</td></tr>
             </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-plus" class="tab-panel" aria-label="Plus 账号池">
+      <div class="card action-bar-card">
+        <div class="healer-head">
+          <div><h2>Plus 账号池</h2><p class="muted-note">独立管理个人 Plus 账号的登录材料、凭证、额度和 Sub2 自愈。凭证仅保存在服务端。</p></div>
+          <span id="plusTaskStatus" class="pill muted" role="status">打开后读取任务状态</span>
+        </div>
+        <div class="healer-toolbar">
+          <button id="btnPlusImport" class="btn primary" type="button" data-plus-write disabled>+ 导入账号</button>
+          <button class="btn" type="button" data-plus-mode="oauth" data-plus-write disabled>获取凭证</button>
+          <button class="btn cyan" type="button" data-plus-mode="quota" data-plus-write disabled>测额度</button>
+          <button class="btn amber" type="button" data-plus-mode="push" data-plus-write disabled>推 Sub2</button>
+          <button class="btn" type="button" data-plus-mode="heal" data-plus-write disabled>自愈选中</button>
+          <button id="btnPlusDelete" class="btn danger" type="button" data-plus-write disabled>删除选中</button>
+          <button id="btnPlusRefresh" class="btn ghost" type="button">刷新</button>
+          <button id="btnPlusStop" class="btn danger" type="button" disabled>停止任务</button>
+        </div>
+        <p class="muted-note plus-help">批量操作仅处理当前筛选内已勾选的账号。自愈只修复已有远端记录；手动推 Sub2 可新增远端账号。删除仅移除本地账号并停止其自愈，不会删除远端账号。</p>
+        <div class="healer-filters" role="search" aria-label="筛选 Plus 账号">
+          <label class="healer-search-field" for="plusSearch">搜索<input id="plusSearch" class="search-input" type="search" placeholder="邮箱 / 备注" autocomplete="off"></label>
+          <label for="plusStatusFilter">账号状态<select id="plusStatusFilter" class="filter-select"><option value="">全部账号状态</option></select></label>
+          <label for="plusHealFilter">自愈状态<select id="plusHealFilter" class="filter-select"><option value="">全部自愈状态</option></select></label>
+          <button id="btnPlusResetFilters" class="btn sm ghost" type="button">清除筛选</button>
+        </div>
+        <p id="plusLoadStatus" class="muted-note plus-help" role="status">打开 Plus 页签后加载账号。</p>
+        <p id="plusError" class="alert-err" role="alert" hidden></p>
+        <p id="plusNotice" class="muted-note plus-help" role="status" hidden></p>
+      </div>
+      <div class="card table-card">
+        <div class="table-meta-bar plus-table-meta">
+          <span id="plusSelection">当前显示 0 / 0 个 · 可执行已选 0 个</span>
+          <button id="btnPlusClearSelection" class="btn xs ghost" type="button">取消全部勾选</button>
+        </div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Plus 账号列表，可横向滚动">
+          <table class="data-table plus-table">
+            <thead><tr>
+              <th><input id="plusSelectAll" type="checkbox" aria-label="全选当前筛选可见账号" disabled></th>
+              <th>账号邮箱 / 备注</th><th>材料 / 凭证</th><th>剩余额度（5h / 7d）</th>
+              <th>账号状态</th><th>自愈状态</th><th>Sub2</th><th>操作</th>
+            </tr></thead>
+            <tbody id="plusTbody"><tr><td colspan="8" class="empty-cell">等待加载 Plus 账号。</td></tr></tbody>
           </table>
         </div>
       </div>
@@ -877,8 +923,38 @@
     </div>
   </div>
 
+  <div id="plusImportModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="plusImportTitle" hidden>
+    <form id="plusImportForm" class="modal-card wide">
+      <div class="modal-head"><h3 id="plusImportTitle">导入 Plus 账号</h3><button class="btn ghost sm" type="button" data-plus-close="plusImportModal" aria-label="关闭导入">✕</button></div>
+      <div class="modal-body">
+        <label class="field-label" for="plusImportText">每行一个：<code>邮箱----密码----2FA</code>（沿用现有导入格式）</label>
+        <textarea id="plusImportText" class="mono-textarea" rows="9" autocomplete="off" spellcheck="false" required></textarea>
+        <p class="muted-note plus-help">重复导入会更新有变化的材料；材料变化后需重新获取凭证。导入结果仅显示数量和无效行号。</p>
+        <p id="plusImportError" class="alert-err" role="alert" hidden></p>
+      </div>
+      <div class="modal-foot"><button class="btn ghost" type="button" data-plus-close="plusImportModal">取消</button><button id="btnPlusImportSubmit" class="btn primary" type="submit" data-plus-write>导入</button></div>
+    </form>
+  </div>
+  <div id="plusEditModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="plusEditTitle" hidden>
+    <form id="plusEditForm" class="modal-card">
+      <div class="modal-head"><h3 id="plusEditTitle">编辑 Plus 材料与备注</h3><button class="btn ghost sm" type="button" data-plus-close="plusEditModal" aria-label="关闭编辑">✕</button></div>
+      <div class="modal-body plus-edit-fields">
+        <p id="plusEditEmail" class="email-text"></p>
+        <label class="field-label" for="plusEditPassword">新密码（留空保留原值）</label>
+        <input id="plusEditPassword" type="password" autocomplete="new-password">
+        <label class="field-label" for="plusEditTotp">新 2FA 密钥（留空保留原值）</label>
+        <input id="plusEditTotp" type="password" autocomplete="new-password" spellcheck="false">
+        <label class="field-label" for="plusEditNote">备注</label>
+        <textarea id="plusEditNote" rows="3"></textarea>
+        <p class="muted-note plus-help">不会回显密码、2FA 密钥或 OAuth 凭证。账号并发更新时将拒绝覆盖，请重新打开编辑。</p>
+        <p id="plusEditError" class="alert-err" role="alert" hidden></p>
+      </div>
+      <div class="modal-foot"><button class="btn ghost" type="button" data-plus-close="plusEditModal">取消</button><button id="btnPlusEditSave" class="btn primary" type="submit" data-plus-write>保存</button></div>
+    </form>
+  </div>
   <div id="toast" class="toast" hidden></div>
   <script src="/static/api.js?v=20261215_sync1"></script>
-  <script src="/static/app.js?v=sub2_healer_mapping1"></script>
+  <script src="/static/plus.js?v=plus_pool1"></script>
+  <script src="/static/app.js?v=plus_pool1"></script>
 </body>
 </html>
