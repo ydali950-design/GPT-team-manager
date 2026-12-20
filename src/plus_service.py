@@ -136,7 +136,8 @@ class PlusService:
         self.validate_oauth(account, result, target)
         if h._cancelled(cfg):
             return "skipped"
-        self._update(account, workspace_id=result.account_id, plan_type=result.plan_type,
+        self._update(account, heal_source=cfg.api_base.strip().rstrip("/"), heal_state="pending_apply",
+            workspace_id=result.account_id, plan_type=result.plan_type,
             access_token=result.access_token, refresh_token=result.refresh_token, id_token=result.id_token,
             expires_at=result.expires_at, last_refresh=result.last_refresh, status="ready", message="Plus 个人凭证已更新")
         return "succeeded"
@@ -228,7 +229,8 @@ class PlusService:
             raise ValueError("推送后远端身份核验失败，请同步核对")
         if not unchanged():
             raise ValueError("推送期间账号或配置发生变化，请同步核对")
-        self._update(account, sub2_source=source, sub2_account_id=sid, status="pushed", message="已推送 Sub2API")
+        self._update(account, heal_source=source, heal_state="pending_verification",
+            sub2_source=source, sub2_account_id=sid, status="pushed", message="已推送 Sub2API")
         return "succeeded"
 
     def process(self, mode, aid, cfg):

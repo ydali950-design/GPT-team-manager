@@ -73,6 +73,34 @@ def assert_refused(db, pool, operation):
     assert not db._conn().in_transaction
 
 
+def test_manual_recovery_transition_rolls_back_credential_on_failure(db, pool, stored):
+    before = snapshot(db, pool)
+    db._conn().execute("CREATE TRIGGER fail_manual_transition BEFORE UPDATE ON sub2_heal_records "
+                       "BEGIN SELECT RAISE(ABORT, 'transition failed'); END")
+    with pytest.raises(sqlite3.IntegrityError):
+        pool.update(stored['id'], stored['revision'], heal_source=SOURCE, heal_state='pending_apply',
+                    access_token='manual-token')
+    assert snapshot(db, pool) == before
+
+
+@pytest.mark.parametrize('change', ['source', 'email', 'workspace_id', 'cred_id', 'remote_id', 'deleted'])
+def test_manual_transition_does_not_reset_different_identity(db, pool, stored, change):
+    row = pool.update(stored['id'], stored['revision'], sub2_source=SOURCE, sub2_account_id=REMOTE_ID)
+    if change == 'deleted':
+        db.save_sub2_heal_record(SOURCE, REMOTE_ID, state='locally_deleted')
+    elif change == 'remote_id':
+        db._conn().execute('UPDATE sub2_heal_records SET remote_id=?', ('202',))
+    elif change == 'source':
+        db._conn().execute('UPDATE sub2_heal_records SET source=?', ('https://other.example.test',))
+    else:
+        db._conn().execute(f'UPDATE sub2_heal_records SET {change}=?', ('other',))
+    db._conn().commit()
+    before = [dict(r) for r in db._conn().execute('SELECT * FROM sub2_heal_records')]
+    assert pool.update(row['id'], row['revision'], heal_source=SOURCE, heal_state='pending_apply',
+                       access_token='manual-token')
+    assert [dict(r) for r in db._conn().execute('SELECT * FROM sub2_heal_records')] == before
+
+
 @pytest.mark.parametrize("line", [
     import_line("PLUS@EXAMPLE.TEST"),
     f"{EMAIL}===={PASSWORD}===={TOTP}",

@@ -135,7 +135,11 @@ class PlusPoolStore:
                 self.db.notify_change()
         return {"added": added, "updated": updated, "invalid_lines": invalid_lines}
 
-    def update(self, account_id: str, expected_revision: int, **fields: Any) -> dict[str, Any] | None:
+    def update(self, account_id: str, expected_revision: int, *, heal_source: str = "", heal_state: str = "",
+               **fields: Any) -> dict[str, Any] | None:
+        if (bool(heal_source) != bool(heal_state) or not isinstance(heal_source, str)
+                or heal_state not in ("", "pending_apply", "pending_verification")):
+            raise ValueError("Invalid manual Plus healing transition")
         if set(fields) - self._UPDATE_FIELDS or any(not isinstance(value, str) for value in fields.values()):
             raise ValueError("Invalid Plus account fields")
         if type(expected_revision) is not int:
@@ -154,6 +158,17 @@ class PlusPoolStore:
             fields["message"] = safe_sub2_error(fields.get("message", row["message"]), secrets=secrets)
             self._write(conn, row, fields)
             result = conn.execute("SELECT * FROM plus_accounts WHERE id=?", (account_id,)).fetchone()
+            if heal_source:
+                # Only explicit manual OAuth/push actions end an old recovery.
+                # Keep this in the same CAS transaction as the new credential/binding.
+                conn.execute(
+                    "UPDATE sub2_heal_records SET state=?,message=?,next_attempt_at=0,updated_at=?,"
+                    "recovery_code='',recovery_attempts=0,recovery_credential_hash='' "
+                    "WHERE source=? AND cred_id=? AND email=? AND workspace_id=? "
+                    "AND (?='' OR remote_id=?) AND state NOT IN ('locally_deleted','remote_deleted')",
+                    (heal_state, fields["message"], utc_now(), heal_source, result["id"], result["email"],
+                     result["workspace_id"], result["sub2_account_id"], result["sub2_account_id"]),
+                )
         self.db.notify_change()
         return self._row(result, include_secrets=True)
 

@@ -860,11 +860,10 @@ class Sub2Healer:
                 return "skipped"
             if revoked_recovery and phase == "needs_relogin":
                 oauth = self._recover_revoked_team(client, cfg, sid, record, account, details)
-            elif not revoked_recovery and (phase == "needs_relogin" or (phase == "pending_verification" and row["health"] == "needs_relogin")):
+            elif (not revoked_recovery and not (plus_revoked and record.get("recovery_attempts", 0) >= 2)
+                    and (phase == "needs_relogin" or (phase == "pending_verification" and row["health"] == "needs_relogin"))):
                 proxy = self.scheduler._pick_proxy()
                 if plus_revoked:
-                    if record.get("recovery_attempts", 0) >= 2:
-                        return "skipped"
                     record["recovery_attempts"] = record.get("recovery_attempts", 0) + 1
                     self.db.save_sub2_heal_record(source, sid, recovery_attempts=record["recovery_attempts"])
                 if seat.get("refresh_token") and not plus_revoked:

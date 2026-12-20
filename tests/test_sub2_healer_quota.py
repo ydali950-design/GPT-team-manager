@@ -244,3 +244,41 @@ def test_plus_repeated_quota_revocation_caps_fresh_logins(plus):
     assert plus.healer._oauth_fetcher.call_count == 2
     assert state(plus)['state'] == 'pending_apply' and state(plus)['recovery_attempts'] == 2
     assert not plus.fake.applied
+
+
+def test_plus_exhausted_login_attempts_still_verify(plus):
+    assert run_plus(plus, 'oauth')['succeeded'] == 1
+    plus.healer.matrix._quota_fn.side_effect = ProtocolError('revoked', code='token_revoked', status=401)
+    assert run_plus(plus, 'heal')['failed'] == 1
+    plus.healer._oauth_fetcher.reset_mock()
+    plus.healer._oauth_fetcher.side_effect = ProtocolError('offline', code='network_error')
+    for _ in range(2):
+        plus.clock.now += 901
+        assert run_plus(plus, 'heal')['failed'] == 1
+    plus.clock.now += 901
+    assert run_plus(plus, 'heal')['succeeded'] == 1
+    assert plus.fake.tests == ['101']
+    assert plus.healer._oauth_fetcher.call_count == 2
+
+
+@pytest.mark.parametrize('manual_push', [False, True])
+def test_plus_manual_new_oauth_ends_old_recovery_atomically(plus, manual_push):
+    from test_sub2_healer import oauth
+    assert run_plus(plus, 'oauth')['succeeded'] == 1
+    plus.healer.matrix._quota_fn.side_effect = ProtocolError('revoked', code='token_revoked', status=401)
+    assert run_plus(plus, 'heal')['failed'] == 1
+    plus.healer._token_refresher.return_value = oauth(email=current(plus)['email'], account_id='personal-a',
+        plan_type='plus', access_token='manual-new-at', refresh_token='manual-new-rt')
+    assert run_plus(plus, 'oauth')['succeeded'] == 1
+    assert state(plus)['state'] == 'pending_apply' and state(plus)['recovery_code'] == ''
+    plus.healer.matrix._quota_fn.side_effect = None
+    if manual_push:
+        assert run_plus(plus, 'push')['succeeded'] == 1
+        assert state(plus)['state'] == 'pending_verification'
+    plus.healer._oauth_fetcher.reset_mock()
+    plus.healer._token_refresher.reset_mock()
+    assert run_plus(plus, 'heal')['succeeded'] == 1
+    assert len(plus.fake.applied) == 1 and plus.fake.applied[0][1].access_token == 'manual-new-at'
+    assert plus.fake.tests == ['101']
+    plus.healer._oauth_fetcher.assert_not_called()
+    plus.healer._token_refresher.assert_not_called()
