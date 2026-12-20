@@ -18,6 +18,7 @@ from teamctl.vendor.oauth_protocol import CodexOAuthResult, ProtocolError
 from .db import utc_now
 from .sub2_bridge import Sub2ApiClient, classify_sub2_account, safe_sub2_error
 from .team_bridge import read_workspace_members_for_mapping
+from .plus_service import PlusService
 
 
 REPAIR_STATES = {"needs_relogin", "pending_apply", "pending_verification"}
@@ -57,6 +58,7 @@ class Sub2Healer:
         self._state = dict(active=False, phase="idle", total=0, processed=0, succeeded=0,
                            failed=0, skipped=0, last_error="", last_run_at="",
                            mapping_run_id="", mapping_results=[])
+        self.plus = PlusService(self)
 
     def _config(self):
         return self.scheduler.sub2_config()
@@ -82,6 +84,11 @@ class Sub2Healer:
         row = classify_sub2_account(detail, now=self._clock(), extra_secrets=[self._config().api_key])
         # Same email normalization as AccountDB; workspace IDs remain exact.
         row["email"] = row["email"].casefold()
+        credentials = detail.get("credentials")
+        row["plan_type"] = credentials.get("plan_type", "") if isinstance(credentials, dict) else ""
+        ids = [credentials[key] for key in ("chatgpt_account_id", "account_id")
+               if isinstance(credentials, dict) and key in credentials]
+        row["plus_identity_valid"] = bool(ids) and all(type(wid) is str and wid == row["workspace_id"] for wid in ids)
         return row
 
     def status(self):
@@ -173,8 +180,13 @@ class Sub2Healer:
         return self.status()
 
     def start(self, mode, remote_ids=None, *, credential_ids=None, background=True):
-        if not isinstance(mode, str) or mode not in {"sync", "heal", "patrol", "push_missing", "repair_mappings"}:
+        plus_modes = {"plus_oauth", "plus_quota", "plus_push", "plus_heal"}
+        if not isinstance(mode, str) or mode not in {"sync", "heal", "patrol", "push_missing", "repair_mappings"} | plus_modes:
             raise ValueError("未知自愈任务")
+        if mode in plus_modes:
+            if remote_ids is not None:
+                raise ValueError("Plus 任务只接受本地账号 ID")
+            remote_ids = self.plus.select(credential_ids)
         if mode in {"heal", "repair_mappings"} and (not isinstance(remote_ids, list) or not remote_ids
                 or any(not isinstance(x, str) or not re.fullmatch(r"[1-9][0-9]*", x) for x in remote_ids)):
             raise ValueError("请选择有效远端账号，空选择不会执行全量操作")
@@ -186,7 +198,7 @@ class Sub2Healer:
                 raise ValueError("请选择有效本地凭证，空选择不会执行全量推送")
             remote_ids = list(dict.fromkeys(credential_ids))
         cfg = self._config()
-        if not cfg.api_base.strip() or not cfg.api_key.strip():
+        if mode not in {"plus_oauth", "plus_quota"} and (not cfg.api_base.strip() or not cfg.api_key.strip()):
             raise ValueError("请先配置 Sub2API 地址与密钥")
         locks = []
         try:
@@ -259,6 +271,22 @@ class Sub2Healer:
         for seat in seats:
             if seat["seat_status"] in {"active", "pending_oauth"}:
                 spaces.setdefault(seat["email"], set()).add(seat["workspace_id"])
+        for plus in self.plus.store.list_accounts():
+            if plus["workspace_id"]:
+                spaces.setdefault(plus["email"], set()).add(plus["workspace_id"])
+            # Do not use the paginated account listing for identity safety checks.
+            account = self.db.get_account_by_email(plus["email"], include_logs=False)
+            if not account:
+                continue
+            spaces.setdefault(account["email"], set())
+            if account.get("team_account_id"):
+                spaces[account["email"]].add(account["team_account_id"])
+            try:
+                discovered = json.loads(account.get("discovered_workspaces") or "[]")
+                if isinstance(discovered, list):
+                    spaces[account["email"]].update(w for w in discovered if isinstance(w, str) and w)
+            except (TypeError, ValueError):
+                pass  # Existing resolver rejects malformed Team identity data.
         return seats, {email for email, ids in spaces.items() if len(ids) > 1}
 
     def _missing_rows(self, remote):
@@ -297,6 +325,8 @@ class Sub2Healer:
         return rows
 
     def _resolve(self, row, seats, multi, remote):
+        if row.get("plan_type") == "plus" or self.plus.store.get_by_email(row["email"], include_deleted=True):
+            return self.plus.resolve(row, multi, remote)
         email, wid, sid = row["email"], row["workspace_id"], row["remote_id"]
         if email in multi:
             return "multi_workspace", None, None
@@ -338,6 +368,8 @@ class Sub2Healer:
     def _mapping_target(self, row, remote, seats, multi):
         """Eligibility is only a preview; execution rereads remote and local identities."""
         blocked, seat, account = self._resolve(row, seats, multi, remote)
+        if account and account.get("_plus_pool"):
+            return "Plus 账号不执行 Team 空间成员核验", seat, account
         if blocked != "identity_mismatch" or not seat or not account:
             return _BLOCK_MESSAGES.get(blocked, "映射无需修复"), seat, account
         old_id = str(seat.get("sub2_account_id") or "")
@@ -532,6 +564,19 @@ class Sub2Healer:
 
     def _run(self, mode, remote_ids, cfg, locks):
         try:
+            if mode in {"plus_oauth", "plus_quota", "plus_push"}:
+                self._set(total=len(remote_ids), phase=mode)
+                for aid in remote_ids:
+                    if self._cancelled(cfg):
+                        break
+                    outcome = self.plus.process(mode, aid, cfg)
+                    with self._lock:
+                        self._state["processed"] += 1
+                        self._state[outcome] += 1
+                    self.db.notify_change()
+                with self._lock:
+                    self._remote_inventory = None
+                return
             client = self._client_factory(cfg)
             client.cancel_event = self._stop_event
             self._scan(client, cfg)
@@ -556,10 +601,20 @@ class Sub2Healer:
                     self._scan(client, cfg)
                 return
             records = {r["remote_id"]: r for r in self.db.list_sub2_heal_records(cfg.api_base.strip().rstrip("/"))}
-            selected = (list(dict.fromkeys(remote_ids)) if mode == "heal" else
+            if mode == "plus_heal":
+                selected_ids = set(remote_ids)
+                selected = [sid for sid, row in records.items() if row["cred_id"] in selected_ids]
+                matched = {row["cred_id"] for row in records.values() if row["cred_id"] in selected_ids}
+                for aid in selected_ids - matched:
+                    account = self.plus.store.get(aid, include_secrets=True)
+                    if account:
+                        self.plus.store.update(aid, account["revision"], status="error", message="远端未找到对应 Plus 账号；自愈不会自动新建，请先获取凭证并推送")
+                self._set(skipped=len(selected_ids - matched), processed=len(selected_ids - matched))
+            else:
+                selected = (list(dict.fromkeys(remote_ids)) if mode == "heal" else
                         [sid for sid, row in records.items() if row["state"] in REPAIR_STATES
                          and row["next_attempt_at"] <= self._clock()])
-            self._set(total=len(selected), phase="healing")
+            self._set(total=len(selected) + self.status()["processed"], phase="healing")
             with ThreadPoolExecutor(max_workers=self.status()["concurrency"]) as pool:
                 results = pool.map(lambda sid: self._process(sid, records.get(sid), cfg), selected)
                 for result in results:
@@ -630,14 +685,22 @@ class Sub2Healer:
         source = cfg.api_base.strip().rstrip("/")
         if not record or record["state"] not in REPAIR_STATES or record["next_attempt_at"] > self._clock() or self._cancelled(cfg):
             return "skipped"
-        account = self.db.get_account_by_email(record["email"], include_secrets=True, include_logs=False)
+        account = self.plus.store.get(record["cred_id"], include_secrets=True)
+        if account is None:
+            account = self.db.get_account_by_email(record["email"], include_secrets=True, include_logs=False)
         if not account:
             self.db.save_sub2_heal_record(source, sid, state="missing_local", message=_BLOCK_MESSAGES["missing_local"])
             return "skipped"
         with self.db.try_lock_account(account["id"]) as acquired:
             if not acquired or account.get("status") in {"queued", "running", "retry_wait"}:
                 return "skipped"
-            return self._repair(sid, record, account, cfg)
+            result = self._repair(sid, record, account, cfg)
+            plus = self.plus.store.get(record["cred_id"], include_secrets=True)
+            if plus:
+                saved = next((r for r in self.db.list_sub2_heal_records(source) if r["remote_id"] == sid), None)
+                if saved:
+                    self.plus.store.update(plus["id"], plus["revision"], status=saved["state"], message=saved["message"])
+            return result
 
     def _repair(self, sid, record, account, cfg):
         source = cfg.api_base.strip().rstrip("/")
@@ -699,10 +762,16 @@ class Sub2Healer:
                 if (str(oauth.email).strip().casefold() != record["email"] or oauth.account_id != record["workspace_id"]
                         or not oauth.access_token or not oauth.refresh_token):
                     raise ProtocolError("新凭证身份不匹配或内容不完整，未写入", code="identity_mismatch")
-                if not self.db.save_sub2_heal_credentials(source, sid, seat["id"], oauth):
+                if account.get("_plus_pool"):
+                    self.plus.validate_oauth(account, oauth, record["workspace_id"])
+                    saved = self.plus.store.save_heal_credentials(source, sid, seat, oauth)
+                else:
+                    saved = self.db.save_sub2_heal_credentials(source, sid, seat["id"], oauth)
+                if not saved:
                     raise ProtocolError("本地账号或席位已改变，停止回写", code="locally_deleted")
                 phase = "pending_apply"
-                seat = self.db.get_seat_credential(seat["id"], include_secrets=True)
+                seat = (self.plus.store.get(seat["id"], include_secrets=True) if account.get("_plus_pool")
+                        else self.db.get_seat_credential(seat["id"], include_secrets=True))
             if self._cancelled(cfg):
                 return "skipped"
             if phase == "pending_apply":
@@ -727,12 +796,16 @@ class Sub2Healer:
                 oauth = CodexOAuthResult(email=seat["email"], account_id=seat["workspace_id"],
                     access_token=seat["access_token"], refresh_token=seat["refresh_token"], id_token=seat["id_token"],
                     plan_type=seat["plan_type"], expires_at=seat["expires_at"], last_refresh=seat["last_refresh"])
+                if account.get("_plus_pool"):
+                    self.plus.validate_oauth(account, oauth, record["workspace_id"])
                 applied = client.apply_oauth_credentials(sid, oauth, sync_groups=False)
                 data = applied.get("data", applied) if isinstance(applied, dict) else None
                 if (not isinstance(data, dict) or str(data.get("id") or "") != sid
                         or ("code" in applied and (type(applied["code"]) is not int or applied["code"] != 0))):
                     raise ProtocolError("Sub2API 回写未返回原账号的有效确认，等待重试", code="sub2_invalid_apply")
-                if not self.db.mark_sub2_heal_applied(source, sid, seat["id"]):
+                marked = (self.plus.store.mark_heal_applied(source, sid, seat) if account.get("_plus_pool")
+                          else self.db.mark_sub2_heal_applied(source, sid, seat["id"]))
+                if not marked:
                     raise ProtocolError("回写后本地账号已删除，未恢复本地数据", code="locally_deleted")
                 phase = "pending_verification"
             if self._cancelled(cfg):

@@ -270,7 +270,7 @@ def create_app(
     @app.before_request
     def _guard_healing_mutations():
         if (request.path.startswith("/api/") and request.method in {"POST", "PUT", "PATCH", "DELETE"}
-                and not request.path.startswith("/api/sub2/healer")):
+                and not request.path.startswith("/api/sub2/healer") and request.path != "/api/plus/run"):
             if not healer.begin_mutation():
                 return jsonify({"ok": False, "busy": True, "error": "Sub2 自愈任务运行中，请等待或停止后操作"}), 409
             g.healer_mutation_lock = True
@@ -1485,6 +1485,52 @@ def create_app(
             return jsonify({"ok": False, "error": str(exc), "groups": []}), 400
 
     # ==================== MATRIX ENGINE (MAXIMIZE CODEX CREDENTIALS) ====================
+
+    @app.route("/api/plus/accounts", methods=["GET"])
+    def api_plus_accounts():
+        return jsonify(healer.plus.snapshot())
+
+    @app.route("/api/plus/accounts/import", methods=["POST"])
+    def api_plus_import():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"text"} or not isinstance(body["text"], str):
+            return jsonify({"ok": False, "error": "请提供 text 账号材料文本"}), 400
+        return jsonify({"ok": True, **healer.plus.store.import_lines(body["text"])})
+
+    @app.route("/api/plus/accounts/<account_id>", methods=["PATCH"])
+    def api_plus_edit(account_id):
+        try:
+            healer.plus.edit(account_id, request.get_json(silent=True))
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409
+        return jsonify({"ok": True})
+
+    @app.route("/api/plus/accounts/delete", methods=["POST"])
+    def api_plus_delete():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or set(body) != {"account_ids"}:
+            return jsonify({"ok": False, "error": "请提供 account_ids 账号 ID 数组"}), 400
+        try:
+            ids = healer.plus.select(body["account_ids"])
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "deleted": healer.plus.store.delete(ids)})
+
+    @app.route("/api/plus/run", methods=["POST"])
+    def api_plus_run():
+        body = request.get_json(silent=True)
+        if (not isinstance(body, dict) or set(body) != {"mode", "account_ids"}
+                or not isinstance(body["mode"], str) or body["mode"] not in {"oauth", "quota", "push", "heal"}):
+            return jsonify({"ok": False, "error": "mode 必须为 oauth、quota、push 或 heal，并提供 account_ids"}), 400
+        try:
+            state = healer.start("plus_" + body["mode"], credential_ids=body["account_ids"])
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "busy": True, "error": str(exc)}), 409
+        return jsonify({"ok": True, "healer": state})
 
     @app.route("/api/sub2/healer", methods=["GET"])
     def api_sub2_healer():
