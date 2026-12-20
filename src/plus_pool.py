@@ -124,6 +124,12 @@ class PlusPoolStore:
                         # Keep verified identity and notes; discard old credentials and binding.
                         self._write(conn, row, {**self._RESET_FIELDS, "password": password,
                                                "totp_secret": totp, "deleted": 0})
+                        conn.execute(
+                            "UPDATE sub2_heal_records SET state='needs_relogin',"
+                            "message='本地材料已更新，等待重新获取凭证',next_attempt_at=0,updated_at=? "
+                            "WHERE cred_id=? AND state!='remote_deleted'",
+                            (utc_now(), row["id"]),
+                        )
                         updated += 1
             if added or updated:
                 self.db.notify_change()

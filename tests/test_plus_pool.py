@@ -143,6 +143,36 @@ def test_totp_only_change_also_invalidates_old_credentials(pool, stored):
     assert row["revision"] == stored["revision"] + 1
 
 
+@pytest.mark.parametrize("phase", ["pending_apply", "pending_verification", "locally_deleted"])
+def test_reimport_restarts_old_healing_phases_for_only_this_credential(db, pool, stored, phase):
+    if phase == "locally_deleted":
+        assert pool.delete([stored["id"]]) == 1
+    db.save_sub2_heal_record(SOURCE, REMOTE_ID, state=phase, next_attempt_at=12345.0)
+    db.save_sub2_heal_record(SOURCE, "102", email=EMAIL, workspace_id=WORKSPACE, cred_id=stored["id"],
+                             state="remote_deleted", message="keep-remote-deletion")
+    db.save_sub2_heal_record(SOURCE, "103", email=EMAIL, workspace_id="team-A", cred_id="team-seat",
+                             state="pending_apply", message="keep-team", next_attempt_at=67890.0)
+    before = {row["remote_id"]: row for row in db.list_sub2_heal_records(SOURCE)}
+    assert pool.import_lines(import_line(password="changed-password"))["updated"] == 1
+    after = {row["remote_id"]: row for row in db.list_sub2_heal_records(SOURCE)}
+    assert after[REMOTE_ID]["state"] == "needs_relogin" and after[REMOTE_ID]["next_attempt_at"] == 0
+    assert after[REMOTE_ID]["cred_id"] == stored["id"]
+    assert after["102"] == before["102"] and after["103"] == before["103"]
+    fresh = pool.get(stored["id"], include_secrets=True)
+    assert fresh["access_token"] == fresh["refresh_token"] == ""
+    assert pool.save_heal_credentials(SOURCE, REMOTE_ID, fresh, oauth())
+
+
+def test_material_edit_preserves_verified_credentials_but_invalidates_inflight_revision(db, pool, stored):
+    before = db.list_sub2_heal_records(SOURCE)
+    fresh = pool.update(stored["id"], stored["revision"], password="edited-password", totp_secret="GEZDGNBVGY3TQOJQ")
+    assert fresh["revision"] == stored["revision"] + 1
+    for key in ("workspace_id", "plan_type", "access_token", "refresh_token", "id_token"):
+        assert fresh[key] == stored[key]
+    assert db.list_sub2_heal_records(SOURCE) == before
+    assert_refused(db, pool, lambda: pool.save_heal_credentials(SOURCE, REMOTE_ID, stored, oauth()))
+
+
 @pytest.mark.parametrize("fields", [
     {"email": "elsewhere@example.test"}, {"id": "other-id"}, {"deleted": 0}, {"revision": 44},
     {"created_at": "changed"}, {"updated_at": "changed"}, {"team_account_id": "team"}, {"note": None},
@@ -338,8 +368,10 @@ def test_mark_applied_requires_verified_plus_identity_and_both_tokens(db, pool, 
     assert_refused(db, pool, lambda: pool.mark_heal_applied(SOURCE, REMOTE_ID, row))
 
 
-@pytest.mark.parametrize("operation", ["save", "mark", "delete"])
+@pytest.mark.parametrize("operation", ["save", "mark", "delete", "import", "restore"])
 def test_shared_record_failure_rolls_back_entire_transaction(db, pool, stored, operation):
+    if operation == "restore":
+        assert pool.delete([stored["id"]]) == 1
     db._conn().execute("CREATE TRIGGER block_heal BEFORE UPDATE ON sub2_heal_records "
                        "BEGIN SELECT RAISE(ABORT,'blocked'); END")
     db._conn().commit()
@@ -349,6 +381,8 @@ def test_shared_record_failure_rolls_back_entire_transaction(db, pool, stored, o
             pool.save_heal_credentials(SOURCE, REMOTE_ID, stored, oauth())
         elif operation == "mark":
             pool.mark_heal_applied(SOURCE, REMOTE_ID, stored)
+        elif operation in ("import", "restore"):
+            pool.import_lines(import_line(password="changed-password"))
         else:
             pool.delete([stored["id"]])
     assert snapshot(db, pool) == before
@@ -365,6 +399,9 @@ def test_pool_write_failure_rolls_back_deletion_record_and_batch_import(db, pool
     assert snapshot(db, pool) == before
     with pytest.raises(sqlite3.IntegrityError, match="blocked"):
         pool.import_lines(import_line("another@example.test") + "\n" + import_line(password="changed"))
+    assert snapshot(db, pool) == before
+    with pytest.raises(sqlite3.IntegrityError, match="blocked"):
+        pool.update(stored["id"], stored["revision"], password="changed-password", note="changed-note")
     assert snapshot(db, pool) == before
     assert not db._conn().in_transaction
 
