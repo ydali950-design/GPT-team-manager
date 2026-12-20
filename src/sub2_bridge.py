@@ -104,6 +104,31 @@ def safe_sub2_error(error: Any, *, secrets: Sequence[str] = ()) -> str:
     return text[:500]
 
 
+def explicit_token_revoked(error: Any) -> bool:
+    """Recognize the exact upstream error code, never infer revocation from a 401."""
+    if isinstance(error, str):
+        text = error.strip()
+        if text == "token_revoked":
+            return True
+        if text.startswith("API returned 401: "):
+            text = text[len("API returned 401: "):].strip()
+        def unique_fields(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("Duplicate error field")
+                obj[key] = value
+            return obj
+        try:
+            error = json.loads(text, object_pairs_hook=unique_fields)
+        except (TypeError, ValueError):
+            return False
+    if not isinstance(error, dict):
+        return False
+    detail = error.get("error") if isinstance(error.get("error"), dict) else error
+    return detail.get("code") == "token_revoked"
+
+
 def _sub2_future_timestamp(value: Any, now: float) -> bool:
     if not isinstance(value, str) or not value.strip():
         return False
@@ -146,7 +171,7 @@ def classify_sub2_account(raw: dict[str, Any], *, now: datetime | float | None =
         health = "error"
     else:
         health = "healthy"
-    return {
+    result = {
         "remote_id": str(raw.get("id") or "").strip(),
         "email": str(creds.get("email") or "").strip(),
         "workspace_id": str(creds.get("chatgpt_account_id") or creds.get("account_id") or "").strip(),
@@ -154,6 +179,10 @@ def classify_sub2_account(raw: dict[str, Any], *, now: datetime | float | None =
         "error": safe_sub2_error(error, secrets=secrets),
         "schedulable": bool(raw.get("schedulable", True)),
     }
+    if health == "needs_relogin" and any(explicit_token_revoked(raw.get(key)) for key in
+                                        ("error_message", "temp_unschedulable_reason")):
+        result["auth_error_code"] = "token_revoked"
+    return result
 
 
 class Sub2ApiClient:
@@ -497,6 +526,7 @@ class Sub2ApiClient:
         completed = False
         malformed = False
         failure = ""
+        revoked = False
         data_lines: list[str] = []
 
         def event_object(pairs):
@@ -528,6 +558,7 @@ class Sub2ApiClient:
                     event.get("type") == "test_complete" and event.get("success") is False
                 ):
                     failure = failure or str(event.get("error") or event.get("message") or "Sub2API 验活失败")
+                    revoked = revoked or explicit_token_revoked(event.get("error")) or explicit_token_revoked(event.get("message"))
                 elif event.get("type") == "test_complete":
                     if event.get("success") is True:
                         completed = True
@@ -536,7 +567,10 @@ class Sub2ApiClient:
         if failure:
             message = safe_sub2_error(failure, secrets=[self.cfg.api_key, *extra_secrets])
             health = classify_sub2_account({"status": "error", "error_message": failure})["health"]
-            return {"ok": False, "health": health, "message": message}
+            result = {"ok": False, "health": health, "message": message}
+            if revoked and health == "needs_relogin":
+                result["auth_error_code"] = "token_revoked"
+            return result
         if completed and not malformed and not data_lines:
             return {"ok": True, "health": "healthy", "message": "Sub2API 验活通过"}
         return {"ok": None, "health": "pending_verification", "message": "Sub2API 未返回明确的验活完成结果"}

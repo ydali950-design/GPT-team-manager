@@ -33,6 +33,20 @@ def test_plus_automated_patrol_uses_local_refresh_token(plus):
     plus.healer._oauth_fetcher.assert_not_called()
 
 
+def test_plus_explicit_revocation_does_not_enter_team_full_recovery(plus):
+    run(plus, "oauth")
+    plus.healer._oauth_fetcher.reset_mock()
+    plus.fake.rows[0]['error_message'] = 'token_revoked'
+    plus.healer._workspace_probe = Mock(side_effect=AssertionError('no Team probe'))
+    plus.healer.scheduler._sms_client_factory = Mock(side_effect=AssertionError('no new Team SMS flow'))
+    assert run(plus, 'heal')['succeeded'] == 1
+    plus.healer._token_refresher.assert_called_once()
+    plus.healer._oauth_fetcher.assert_not_called()
+    plus.healer._workspace_probe.assert_not_called()
+    plus.healer.scheduler._sms_client_factory.assert_not_called()
+    assert record(plus)['recovery_code'] == ''
+
+
 @pytest.mark.parametrize("conflict", ["remote", "team_seat", "team_primary", "team_discovered"])
 def test_multi_space_email_skips_plus_healing(plus, conflict):
     if conflict == "remote":

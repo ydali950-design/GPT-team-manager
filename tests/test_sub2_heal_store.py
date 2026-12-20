@@ -84,3 +84,47 @@ def test_cooldown_is_persistent_and_records_are_service_scoped(stored):
     assert db.list_sub2_heal_records("https://other.example.test") == []
     with pytest.raises(ValueError):
         db.save_sub2_heal_record(SOURCE, "101", access_token="must-not-store")
+
+
+def test_revocation_intent_and_attempts_survive_credential_phases_and_restart(stored):
+    db, _, cid = stored
+    db.save_sub2_heal_record(SOURCE, "101", recovery_code="token_revoked", recovery_attempts=1)
+    assert db.save_sub2_heal_credentials(SOURCE, "101", cid, oauth())
+    assert db.mark_sub2_heal_applied(SOURCE, "101", cid)
+    db.close()
+    reopened = AccountDB(db.db_path)
+    try:
+        row = reopened.list_sub2_heal_records(SOURCE)[0]
+        assert row["recovery_code"] == "token_revoked" and row["recovery_attempts"] == 1
+        assert row["state"] == "pending_verification"
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("fields", [dict(recovery_code="invalid_grant"), dict(recovery_attempts=-1),
+                                   dict(recovery_attempts=True), dict(recovery_attempts=3)])
+def test_invalid_recovery_metadata_is_rejected(stored, fields):
+    db, _, _ = stored
+    with pytest.raises(ValueError):
+        db.save_sub2_heal_record(SOURCE, "101", **fields)
+
+
+def test_old_diagnostic_schema_is_migrated_without_changing_existing_record(tmp_path):
+    path = tmp_path / 'old.db'
+    with sqlite3.connect(path) as conn:
+        conn.execute('''CREATE TABLE sub2_heal_records (
+            source TEXT NOT NULL, remote_id TEXT NOT NULL, email TEXT NOT NULL DEFAULT '',
+            workspace_id TEXT NOT NULL DEFAULT '', cred_id TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'error', message TEXT NOT NULL DEFAULT '',
+            schedulable INTEGER NOT NULL DEFAULT 1, next_attempt_at REAL NOT NULL DEFAULT 0,
+            last_healed_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+            PRIMARY KEY(source,remote_id))''')
+        conn.execute("INSERT INTO sub2_heal_records (source,remote_id,state,message,updated_at) VALUES (?,?,?,?,?)",
+                     (SOURCE, '101', 'pending_verification', 'keep', 'before'))
+    db = AccountDB(path)
+    try:
+        row = db.list_sub2_heal_records(SOURCE)[0]
+        assert row['state'] == 'pending_verification' and row['message'] == 'keep' and row['updated_at'] == 'before'
+        assert row['recovery_code'] == '' and row['recovery_attempts'] == 0
+    finally:
+        db.close()

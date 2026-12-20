@@ -483,6 +483,11 @@ class AccountDB:
                 conn.execute("ALTER TABLE child_accounts ADD COLUMN login_ok INTEGER NOT NULL DEFAULT 0")
             if "web_access_token" not in cols:
                 conn.execute("ALTER TABLE child_accounts ADD COLUMN web_access_token TEXT NOT NULL DEFAULT ''")
+            heal_cols = {r[1] for r in conn.execute("PRAGMA table_info(sub2_heal_records)").fetchall()}
+            if "recovery_code" not in heal_cols:
+                conn.execute("ALTER TABLE sub2_heal_records ADD COLUMN recovery_code TEXT NOT NULL DEFAULT ''")
+            if "recovery_attempts" not in heal_cols:
+                conn.execute("ALTER TABLE sub2_heal_records ADD COLUMN recovery_attempts INTEGER NOT NULL DEFAULT 0")
             conn.commit()
             self._initialized = True
 
@@ -505,9 +510,14 @@ class AccountDB:
 
     def save_sub2_heal_record(self, source: str, remote_id: str, **fields: Any) -> None:
         allowed = {"email", "workspace_id", "cred_id", "state", "message", "schedulable",
-                   "next_attempt_at", "last_healed_at"}
+                   "next_attempt_at", "last_healed_at", "recovery_code", "recovery_attempts"}
         if not source or not remote_id or set(fields) - allowed:
             raise ValueError("Invalid Sub2 healing record")
+        if "recovery_code" in fields and fields["recovery_code"] not in ("", "token_revoked"):
+            raise ValueError("Invalid recovery code")
+        if "recovery_attempts" in fields and (type(fields["recovery_attempts"]) is not int
+                                             or not 0 <= fields["recovery_attempts"] <= 2):
+            raise ValueError("Invalid recovery attempts")
         values = {**fields, "updated_at": utc_now()}
         with self._write_lock, self._conn() as conn:
             names = list(values)
