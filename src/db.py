@@ -715,6 +715,69 @@ class AccountDB:
         self.notify_change()
         return True
 
+    def save_seat_push_quota(
+        self, expected: dict, quota: dict, *, source: str = "", remote_id: str = ""
+    ) -> dict | None:
+        """Save measured quota against an exact seat snapshot without reviving deleted rows."""
+        credential_keys = ("access_token", "refresh_token", "id_token", "expires_at", "last_refresh", "plan_type")
+        seat_keys = ("id", "account_id", "email", "workspace_id", "seat_status", "sub2_account_id",
+                     "created_at", "updated_at")
+        if (not isinstance(expected, dict)
+                or any(not isinstance(expected.get(key), str) for key in seat_keys + credential_keys)
+                or expected["seat_status"] != "active"
+                or not isinstance(source, str) or not isinstance(remote_id, str)
+                or bool(source) != bool(remote_id)):
+            return None
+        with self._write_lock, self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            seat = conn.execute("SELECT * FROM seat_credentials WHERE id=?", (expected["id"],)).fetchone()
+            if (seat is None or any(seat[key] != expected[key] for key in seat_keys)
+                    or heal_credential_hash(seat) != heal_credential_hash(expected)
+                    or conn.execute(
+                        "SELECT 1 FROM local_deletions WHERE email=? AND seat_id IN ('',?) LIMIT 1",
+                        (seat["email"], seat["id"]),
+                    ).fetchone() is not None):
+                return None
+            account = conn.execute("SELECT * FROM child_accounts WHERE id=?", (seat["account_id"],)).fetchone()
+            if account is None or account["email"] != seat["email"]:
+                return None
+            record = None
+            if source:
+                record = conn.execute(
+                    "SELECT * FROM sub2_heal_records WHERE source=? AND remote_id=?", (source, remote_id),
+                ).fetchone()
+                if (record is None or record["state"] != "pending_apply"
+                        or record["cred_id"] != seat["id"] or record["email"] != seat["email"]
+                        or record["workspace_id"] != seat["workspace_id"]
+                        or seat["sub2_account_id"] not in ("", remote_id)
+                        or (record["recovery_code"]
+                            and record["recovery_credential_hash"] != heal_credential_hash(seat))):
+                    return None
+            now = utc_now()
+            primary = quota.get("primary") or {}
+            secondary = quota.get("secondary") or {}
+            p5, p7 = primary.get("remaining_percent"), secondary.get("remaining_percent")
+            values = (quota["plan_type"], int(p5) if p5 is not None else None, primary.get("reset_at"),
+                      int(p7) if p7 is not None else None, secondary.get("reset_at"),
+                      1 if quota.get("allowed", True) else 0, str(quota.get("checked_at") or now), now)
+            assignments = ("plan_type=?,quota_5h_pct=?,quota_5h_reset=?,quota_7d_pct=?,quota_7d_reset=?,"
+                           "quota_allowed=?,quota_checked_at=?,quota_ok=1,updated_at=?")
+            conn.execute(f"UPDATE seat_credentials SET {assignments} WHERE id=?", (*values, seat["id"]))
+            if (account["team_account_id"] == seat["workspace_id"]
+                    and account["chatgpt_account_id"] == seat["workspace_id"]
+                    and account["sub2_account_id"] == seat["sub2_account_id"]
+                    and all(account[key] == expected[key] for key in ("access_token", "refresh_token", "id_token"))):
+                conn.execute(f"UPDATE child_accounts SET {assignments} WHERE id=?", (*values, account["id"]))
+            updated = conn.execute("SELECT * FROM seat_credentials WHERE id=?", (seat["id"],)).fetchone()
+            if record is not None and record["recovery_code"]:
+                conn.execute(
+                    "UPDATE sub2_heal_records SET recovery_credential_hash=? WHERE source=? AND remote_id=?",
+                    (heal_credential_hash(updated), source, remote_id),
+                )
+            result = self._mask_seat_row(updated, include_secrets=True)
+        self.notify_change()
+        return result
+
     def bind_sub2_missing_account(self, expected: dict, remote_id: str) -> bool:
         """Bind a manual push without reviving deleted rows or replacing newer credentials."""
         with self._write_lock, self._conn() as conn:
