@@ -17,7 +17,7 @@ REVOKED = 'API returned 401: ' + json.dumps({'error': {
 @pytest.fixture
 def revoked(case, monkeypatch):
     for key in ('SMS_MODE', 'SUB2API_API_BASE'):
-        monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv(key, '')
     case.fake.rows[0]['error_message'] = REVOKED
     case.healer._workspace_probe = Mock(return_value=dict(email=EMAIL, workspace_id='space-a', seats_used=5, seats_entitled=5))
     case.healer.scheduler._sms_client_factory = Mock()
