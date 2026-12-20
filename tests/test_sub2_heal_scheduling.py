@@ -348,3 +348,89 @@ def test_nested_remote_reads_and_schedule_post_share_rate_budget(request, monkey
     assert result["succeeded"] == 1
     assert [method for method, _, _ in calls].count("POST") == 1
     assert subject.fake.rows[0]["schedulable"] is True
+
+
+@pytest.mark.parametrize("pool", ["case", "plus"])
+@pytest.mark.parametrize("change", ["email", "space", "multi", "deactivated", "stop", "disable", "unchanged", "repeat"])
+def test_shared_429_during_final_slot_rechecks_remote_before_scheduling(request, monkeypatch, pool, change):
+    subject = request.getfixturevalue(pool)
+    enable(subject)
+    clock = SimpleNamespace(now=10000.0, armed=False)
+    calls, checks = [], []
+
+    def sleep(seconds):
+        if clock.armed:
+            clock.armed = False
+            row = subject.fake.rows[0]
+            if change == "email":
+                row["credentials"]["email"] = "changed@example.test"
+            elif change == "space":
+                row["credentials"]["chatgpt_account_id"] = "changed-space"
+            elif change == "multi":
+                subject.fake.rows.append(remote("102", "space-b", email=row["credentials"]["email"]))
+            elif change == "deactivated":
+                row["error_message"] = "account_deactivated"
+            elif change == "stop":
+                subject.healer.stop()
+            elif change == "disable":
+                subject.healer.configure(**CONFIG, enable_scheduling=False)
+        clock.now += seconds
+
+    monkeypatch.setattr(sub2_bridge, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    monkeypatch.setattr(Sub2ApiClient, "_request_interval", 1.0)
+    monkeypatch.setattr(Sub2ApiClient, "_next_request", {})
+
+    def response(status, data):
+        payload = {"code": 0, "data": data}
+        return SimpleNamespace(status_code=status, headers={"Retry-After": "60"},
+                               text=json.dumps(payload), json=lambda: deepcopy(payload))
+
+    def send(method, url, **kwargs):
+        path = urlsplit(url).path
+        assert not calls or clock.now - calls[-1][2] >= 1.0
+        calls.append((method, path, clock.now))
+        if method == "GET" and path == "/api/v1/admin/accounts":
+            return response(200, {"items": subject.fake.rows, "page": 1, "page_size": 200,
+                                  "pages": 1, "total": len(subject.fake.rows)})
+        if method == "GET" and path == "/api/v1/admin/accounts/101":
+            return response(200, subject.fake.rows[0])
+        assert method == "POST" and path == "/api/v1/admin/accounts/101/schedulable"
+        assert json.loads(kwargs["data"]) == {"schedulable": True}
+        subject.fake.rows[0]["schedulable"] = True
+        return response(200, subject.fake.rows[0])
+
+    client = Sub2ApiClient(subject.healer._config(), http_client=SimpleNamespace(request=send))
+    client.cfg.retries = 2
+    other_cfg = deepcopy(client.cfg)
+    other_cfg.retries = 1
+
+    def limited(method, url, **kwargs):
+        calls.append((method, urlsplit(url).path, clock.now))
+        return response(429, {})
+
+    other = Sub2ApiClient(other_cfg, http_client=SimpleNamespace(request=limited))
+    subject.fake.get_account = client.get_account
+    subject.fake.list_accounts = client.list_accounts
+
+    def schedule(sid, value=True, *, before_request=None, before_send=None):
+        def prepare():
+            ready = before_request()
+            checks.append(clock.now)
+            if ready and (len(checks) == 1 or change == "repeat"):
+                with pytest.raises(ProtocolError) as caught:
+                    other.get_account("101")
+                assert caught.value.status == 429
+                clock.armed = True
+            return ready
+        return client.set_schedulable(sid, value, before_request=prepare, before_send=before_send)
+
+    subject.fake.set_schedulable = schedule
+    result = run(subject) if pool == "case" else run_plus(subject, "heal")
+    posts = [item for item in calls if item[0] == "POST"]
+    assert len(posts) == int(change == "unchanged")
+    assert result["succeeded"] == int(change == "unchanged")
+    assert subject.fake.rows[0]["schedulable"] is (change == "unchanged")
+    if change == "unchanged":
+        assert len(checks) == 2 and state(subject)["state"] == "healthy"
+    if change == "repeat":
+        assert len(checks) == 2 and state(subject)["state"] == "pending_verification"

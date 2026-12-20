@@ -200,8 +200,9 @@ class Sub2ApiClient:
         self.cancel_event: threading.Event | None = None
         self.on_rate_limit: Callable[[float, int], None] | None = None
 
-    def _wait_request_slot(self, base: str) -> None:
+    def _wait_request_slot(self, base: str) -> bool:
         # All clients in this process share the same server request budget.
+        waited = 0.0
         while True:
             if self.cancel_event is not None and self.cancel_event.is_set():
                 raise ProtocolError("Sub2API 推送已停止", code="sub2_cancelled", retryable=False)
@@ -210,10 +211,12 @@ class Sub2ApiClient:
                 delay = self._next_request.get(base, 0) - now
                 if delay <= 0:
                     self._next_request[base] = now + self._request_interval
-                    return
+                    return waited > self._request_interval
             if self.cancel_event is not None:
+                waited += min(delay, 1.0)
                 self.cancel_event.wait(min(delay, 1.0))
             else:
+                waited += delay
                 time.sleep(delay)
 
     @staticmethod
@@ -526,11 +529,18 @@ class Sub2ApiClient:
             raise ProtocolError("Sub2API 调度状态必须为布尔值", code="sub2_invalid_schedulable", retryable=False)
         def guarded():
             if before_request is not None:
-                if not before_request():
-                    return False
-                # Remote identity reads inside the guard consume shared request slots.
-                # Reserve a new slot for this POST, then recheck local cancellation.
-                self._wait_request_slot(self._base())
+                for _ in range(max(1, int(self.cfg.retries or 4))):
+                    if not before_request():
+                        return False
+                    # Remote reads consume request slots. A prolonged final wait
+                    # invalidates those reads and requires another full guard.
+                    extended = self._wait_request_slot(self._base())
+                    if before_send is not None and not before_send():
+                        return False
+                    if not extended:
+                        return True
+                raise ProtocolError("调度请求持续等待限流，需重新核验远端身份，未启用调度",
+                                    code="sub2_schedule_unverified", retryable=True)
             return before_send is None or before_send()
         payload = self._request_json(
             "POST", f"/api/v1/admin/accounts/{aid}/schedulable", {"schedulable": schedulable},
