@@ -1,10 +1,15 @@
 """Enable remote scheduling only after healing succeeds, with durable safe retries."""
 from copy import deepcopy
+import json
+from types import SimpleNamespace
+from urllib.parse import urlsplit
 from unittest.mock import Mock
 
 import pytest
 
 from src.config import load_settings
+from src.sub2_bridge import Sub2ApiClient
+from src import sub2_bridge
 from test_sub2_healer import case, run, state, remote, EMAIL
 from test_plus_service import plus, run as run_plus
 from teamctl.vendor.oauth_protocol import ProtocolError
@@ -21,9 +26,11 @@ def enable(case):
 def transport(case):
     calls = []
 
-    def set_schedulable(sid, value=True, *, before_request=None):
+    def set_schedulable(sid, value=True, *, before_request=None, before_send=None):
         assert case.fake.tests == [sid] or case.fake.tests == [sid, sid]
         if before_request is not None and not before_request():
+            raise ProtocolError("stopped", code="sub2_push_cancelled")
+        if before_send is not None and not before_send():
             raise ProtocolError("stopped", code="sub2_push_cancelled")
         calls.append((sid, value))
         row = next(row for row in case.fake.rows if str(row["id"]) == sid)
@@ -232,3 +239,112 @@ def test_admin_auth_failure_during_enable_stops_job(case):
     assert result["phase"] == "stopped" and result["succeeded"] == 0
     assert "管理接口鉴权失败" in result["last_error"]
     assert state(case)["state"] == "pending_verification"
+
+
+@pytest.mark.parametrize("pool", ["case", "plus"])
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("change", ["email", "space", "multi", "deactivated"])
+def test_actual_transport_revalidates_remote_after_slot_or_429_wait(request, monkeypatch, pool, retry, change):
+    subject = request.getfixturevalue(pool)
+    enable(subject)
+    calls, waits = [], []
+
+    def response(status, payload):
+        return SimpleNamespace(status_code=status, text=json.dumps(payload), json=lambda: payload)
+
+    def send(method, url, **kwargs):
+        assert method == "POST" and url.endswith("/101/schedulable")
+        calls.append(json.loads(kwargs["data"]))
+        if retry and len(calls) == 1:
+            return response(429, {"message": "rate limited"})
+        subject.fake.rows[0]["schedulable"] = True
+        return response(200, {"code": 0, "data": deepcopy(subject.fake.rows[0])})
+
+    client = Sub2ApiClient(subject.healer._config(), http_client=SimpleNamespace(request=send))
+    monkeypatch.setattr(client, "_retry_after", lambda *_: 0)
+    monkeypatch.setattr(Sub2ApiClient, "_next_request", {})
+
+    def wait(_base):
+        waits.append(True)
+        if len(waits) != (3 if retry else 1):
+            return
+        row = subject.fake.rows[0]
+        if change == "email":
+            row["credentials"]["email"] = "different@example.test"
+        elif change == "space":
+            row["credentials"]["chatgpt_account_id"] = "different-space"
+        elif change == "multi":
+            subject.fake.rows.append(remote("102", "space-b", email=row["credentials"]["email"]))
+        else:
+            row["error_message"] = "account_deactivated"
+
+    monkeypatch.setattr(client, "_wait_request_slot", wait)
+    subject.fake.set_schedulable = client.set_schedulable
+    result = run(subject) if pool == "case" else run_plus(subject, "heal")
+    assert result["succeeded"] == 0
+    assert len(calls) == int(retry)  # The rejected 429 is the only allowed earlier request.
+    assert subject.fake.rows[0]["schedulable"] is False
+
+
+@pytest.mark.parametrize("pool", ["case", "plus"])
+@pytest.mark.parametrize("change", ["stop", "disable"])
+def test_guard_checks_cancellation_again_after_local_inventory(request, monkeypatch, pool, change):
+    subject = request.getfixturevalue(pool)
+    enable(subject)
+    calls = transport(subject)
+    original = subject.healer._inventory
+
+    def inventory(*args):
+        result = original(*args)
+        if subject.fake.tests:
+            if change == "stop":
+                subject.healer.stop()
+            else:
+                subject.healer.configure(**CONFIG, enable_scheduling=False)
+        return result
+
+    monkeypatch.setattr(subject.healer, "_inventory", inventory)
+    result = run(subject) if pool == "case" else run_plus(subject, "heal")
+    assert result["succeeded"] == 0
+    assert not calls and subject.fake.rows[0]["schedulable"] is False
+
+
+@pytest.mark.parametrize("pool", ["case", "plus"])
+def test_nested_remote_reads_and_schedule_post_share_rate_budget(request, monkeypatch, pool):
+    subject = request.getfixturevalue(pool)
+    enable(subject)
+    clock = SimpleNamespace(now=10000.0)
+    calls = []
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(sub2_bridge, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    monkeypatch.setattr(Sub2ApiClient, "_request_interval", 1.0)
+    monkeypatch.setattr(Sub2ApiClient, "_next_request", {})
+
+    def send(method, url, **kwargs):
+        path = urlsplit(url).path
+        assert not calls or clock.now - calls[-1][2] >= 1.0
+        calls.append((method, path, clock.now))
+        if method == "GET" and path == "/api/v1/admin/accounts":
+            data = {"items": deepcopy(subject.fake.rows), "page": 1, "page_size": 200, "pages": 1,
+                    "total": len(subject.fake.rows)}
+        elif method == "GET" and path == "/api/v1/admin/accounts/101":
+            data = deepcopy(subject.fake.rows[0])
+        else:
+            assert method == "POST" and path == "/api/v1/admin/accounts/101/schedulable"
+            assert json.loads(kwargs["data"]) == {"schedulable": True}
+            subject.fake.rows[0]["schedulable"] = True
+            data = deepcopy(subject.fake.rows[0])
+        payload = {"code": 0, "data": data}
+        return SimpleNamespace(status_code=200, text=json.dumps(payload), json=lambda: payload)
+
+    client = Sub2ApiClient(subject.healer._config(), http_client=SimpleNamespace(request=send))
+    subject.fake.get_account = client.get_account
+    subject.fake.list_accounts = client.list_accounts
+    subject.fake.set_schedulable = client.set_schedulable
+    result = run(subject) if pool == "case" else run_plus(subject, "heal")
+    assert result["succeeded"] == 1
+    assert [method for method, _, _ in calls].count("POST") == 1
+    assert subject.fake.rows[0]["schedulable"] is True

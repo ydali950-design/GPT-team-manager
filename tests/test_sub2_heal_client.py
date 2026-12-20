@@ -255,6 +255,25 @@ def test_set_schedulable_rejects_boolean_returned_id_for_id_one():
         client.set_schedulable(1)
 
 
+def test_set_schedulable_final_guard_runs_after_nested_read_budget_wait(monkeypatch):
+    client, http = client_for()
+    events = []
+    def slot(_base):
+        events.append("wait")
+    def prepare():
+        events.append("remote-check")
+        return True
+    def final():
+        events.append("final-check")
+        return False
+    monkeypatch.setattr(client, "_wait_request_slot", slot)
+    with pytest.raises(ProtocolError) as caught:
+        client.set_schedulable(648, before_request=prepare, before_send=final)
+    assert caught.value.code == "sub2_push_cancelled"
+    assert events == ["wait", "remote-check", "wait", "final-check"]
+    assert not http.calls
+
+
 def test_set_schedulable_invalid_confirmation_does_not_expose_response_secrets():
     secrets = ["private-api", "private-access", "private-refresh", "private-id"]
     payload = {"code": 401, "message": " ".join(secrets), "data": account(credentials={

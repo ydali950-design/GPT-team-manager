@@ -833,8 +833,6 @@ class Sub2Healer:
 
     def _enable_healed_scheduling(self, client, cfg, sid, record, seat, details):
         """Called only after explicit liveness success; enable the same verified identity."""
-        remote = self._fresh_identity(client, cfg, sid, record)
-
         def read_detail():
             detail = client.get_account(sid)
             details.append(detail)
@@ -848,10 +846,16 @@ class Sub2Healer:
             return row
 
         row = read_detail()
+        remote = None
 
-        def eligible():
+        def eligible(*, refresh_remote=True):
+            nonlocal row, remote
             if self._cancelled(cfg) or not self.settings.get_bool("SUB2_HEAL_ENABLE_SCHEDULING", False):
                 return False
+            # A request slot / 429 wait may outlive this account's identity or health.
+            if refresh_remote:
+                remote = self._fresh_identity(client, cfg, sid, record)
+                row = read_detail()
             seats, multi = self._inventory(remote)
             blocked, current, _ = self._resolve(row, seats, multi, remote)
             if blocked:
@@ -859,17 +863,15 @@ class Sub2Healer:
             if (current["id"] != seat["id"] or current["sub2_account_id"] != sid
                     or heal_credential_hash(current) != heal_credential_hash(seat)):
                 raise ProtocolError("启用调度前本地凭证或映射已改变", code="identity_mismatch", retryable=False)
-            return True
+            return not self._cancelled(cfg) and self.settings.get_bool("SUB2_HEAL_ENABLE_SCHEDULING", False)
 
-        if not eligible():
-            raise ProtocolError("任务已停止或配置已改变，未继续启用调度", code="sub2_schedule_cancelled")
         if not row["schedulable"]:
-            client.set_schedulable(sid, True, before_request=eligible)
-            row = read_detail()
-            if not row["schedulable"]:
-                raise ProtocolError("远端未确认调度已启用，等待重试", code="sub2_schedule_unverified")
+            client.set_schedulable(sid, True, before_request=eligible,
+                                   before_send=lambda: eligible(refresh_remote=False))
         if not eligible():
             raise ProtocolError("任务已停止或配置已改变，请重新核对调度状态", code="sub2_schedule_cancelled")
+        if not row["schedulable"]:
+            raise ProtocolError("远端未确认调度已启用，等待重试", code="sub2_schedule_unverified")
         return True
 
     def _repair(self, sid, record, account, cfg):

@@ -516,6 +516,7 @@ class Sub2ApiClient:
     def set_schedulable(
         self, sub2_account_id: str | int, schedulable: bool = True, *,
         before_request: Callable[[], bool] | None = None,
+        before_send: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         aid = str(sub2_account_id) if type(sub2_account_id) in (str, int) else ""
         if not re.fullmatch(r"[1-9][0-9]*", aid):
@@ -523,9 +524,17 @@ class Sub2ApiClient:
                                 code="sub2_invalid_account_id", retryable=False)
         if type(schedulable) is not bool:
             raise ProtocolError("Sub2API 调度状态必须为布尔值", code="sub2_invalid_schedulable", retryable=False)
+        def guarded():
+            if before_request is not None:
+                if not before_request():
+                    return False
+                # Remote identity reads inside the guard consume shared request slots.
+                # Reserve a new slot for this POST, then recheck local cancellation.
+                self._wait_request_slot(self._base())
+            return before_send is None or before_send()
         payload = self._request_json(
             "POST", f"/api/v1/admin/accounts/{aid}/schedulable", {"schedulable": schedulable},
-            before_request=before_request,
+            before_request=guarded,
         )
         data = payload.get("data", payload)
         if (type(payload.get("code")) is not int or payload["code"] != 0
