@@ -325,7 +325,9 @@ class Sub2Healer:
         return rows
 
     def _resolve(self, row, seats, multi, remote):
-        if row.get("plan_type") == "plus" or self.plus.store.get_by_email(row["email"], include_deleted=True):
+        plus = self.plus.store.get_by_email(row["email"], include_deleted=True)
+        if row.get("plan_type") == "plus" or (plus and plus["plan_type"] == "plus"
+                and plus["workspace_id"] and plus["workspace_id"] == row["workspace_id"]):
             return self.plus.resolve(row, multi, remote)
         email, wid, sid = row["email"], row["workspace_id"], row["remote_id"]
         if email in multi:
@@ -738,7 +740,7 @@ class Sub2Healer:
                         oauth = self._token_refresher(refresh_token=seat["refresh_token"], fallback_email=account["email"],
                                                       proxy=proxy, cancel_event=self._stop_event)
                     except ProtocolError as exc:
-                        if exc.status != 401 and exc.code not in {"invalid_grant", "invalid_token", "token_expired", "token_revoked"}:
+                        if exc.status != 401 and exc.code not in {"invalid_grant", "invalid_token", "token_expired", "token_revoked", "refresh_token_invalid"}:
                             raise
                 if oauth is None:
                     if not account.get("password") or not account.get("totp_secret"):

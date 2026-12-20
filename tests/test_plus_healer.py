@@ -92,3 +92,48 @@ def test_plus_selected_does_not_heal_other_plus_account(plus):
     plus.fake.rows.append(row)
     assert run(plus, "heal")["succeeded"] == 1
     assert [sid for sid, _ in plus.fake.applied] == ["101"]
+
+
+@pytest.mark.parametrize("mode", ["oauth", "heal"])
+def test_actual_refresh_error_code_falls_back_to_targeted_login(plus, mode):
+    run(plus, "oauth")
+    plus.healer._oauth_fetcher.reset_mock()
+    plus.healer._token_refresher.side_effect = ProtocolError("expired", code="refresh_token_invalid", status=400)
+    assert run(plus, mode)["succeeded"] == 1
+    assert plus.healer._oauth_fetcher.call_args.kwargs["target_workspace_id"] == "personal-a"
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_unverified_plus_import_or_deletion_does_not_capture_team_identity(case, deleted):
+    email = case.fake.rows[0]["credentials"]["email"]
+    case.healer.plus.store.import_lines(email + "----plus-password----JBSWY3DPEHPK3PXP")
+    row = case.healer.plus.store.get_by_email(email)
+    if deleted:
+        case.healer.plus.store.delete([row["id"]])
+    assert case.healer.start("heal", ["101"], background=False)["succeeded"] == 1
+    assert case.db.get_seat_credential(case.cid, include_secrets=True)["refresh_token"] == "new-rt"
+
+
+def test_duplicate_diagnostic_does_not_replace_bound_plus_state(plus):
+    assert run(plus, "heal")["succeeded"] == 1
+    extra = remote(sid="102", email=EMAIL, wid="personal-a")
+    extra["credentials"]["plan_type"] = "plus"
+    plus.fake.rows.append(extra)
+    plus.healer.start("sync", background=False)
+    row = plus.healer.plus.snapshot()["accounts"][0]
+    assert row["sub2_account_id"] == "101" and row["heal_state"] == "healthy"
+
+
+def test_verified_plus_plan_drift_never_routes_to_team(plus):
+    run(plus, "oauth")
+    plus.fake.rows[0]["credentials"]["plan_type"] = "team"
+    assert run(plus, "heal")["succeeded"] == 0
+    assert record(plus)["state"] == "identity_mismatch"
+    assert not plus.fake.applied
+
+
+def test_conflicting_remote_account_id_fields_never_apply(plus):
+    plus.fake.rows[0]["credentials"]["account_id"] = "different-personal"
+    assert run(plus, "heal")["succeeded"] == 0
+    assert record(plus)["state"] == "identity_mismatch"
+    assert not plus.fake.applied

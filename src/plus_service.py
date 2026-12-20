@@ -16,10 +16,13 @@ class PlusService:
         self.store = PlusPoolStore(healer.db)
 
     def snapshot(self):
-        records = {r["cred_id"]: r for r in self.healer.db.list_sub2_heal_records(self.healer._source())}
+        records = self.healer.db.list_sub2_heal_records(self.healer._source())
         rows = self.store.list_accounts()
         for row in rows:
-            record = records.get(row["id"], {})
+            matches = [r for r in records if r["cred_id"] == row["id"]]
+            record = next((r for r in matches if r["remote_id"] == row["sub2_account_id"]), {})
+            if not row["sub2_account_id"] and len(matches) == 1:
+                record = matches[0]
             row["heal_state"] = record.get("state", "")
             row["heal_message"] = record.get("message", "")
         return {"ok": True, "accounts": rows, "healer": self.healer.status()}
@@ -112,7 +115,7 @@ class PlusService:
                 result = h._token_refresher(refresh_token=account["refresh_token"], fallback_email=account["email"],
                     proxy=proxy, cancel_event=h._stop_event)
             except ProtocolError as exc:
-                if exc.status != 401 and exc.code not in {"invalid_grant", "invalid_token", "token_expired", "token_revoked"}:
+                if exc.status != 401 and exc.code not in {"invalid_grant", "invalid_token", "token_expired", "token_revoked", "refresh_token_invalid"}:
                     raise
         if result is None:
             if not account["password"] or not account["totp_secret"]:
