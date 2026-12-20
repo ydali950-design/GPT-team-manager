@@ -66,7 +66,7 @@ class FakeRemote:
 
 @pytest.fixture
 def case(tmp_path, monkeypatch):
-    for key in ("WEBUI_PASSWORD", "SUB2_AUTO_PATROL", "SUB2_PATROL_INTERVAL", "SUB2_HEAL_CONCURRENCY"):
+    for key in ("WEBUI_PASSWORD", "SUB2_AUTO_PATROL", "SUB2_PATROL_INTERVAL", "SUB2_HEAL_CONCURRENCY", "SUB2_HEAL_ENABLE_SCHEDULING"):
         monkeypatch.setenv(key, os.environ.get(key, ""))
     settings = load_settings(tmp_path)
     settings.env_path.write_text("SUB2API_API_BASE=https://sub2.example.test\nSUB2API_API_KEY=secret-api-key\n"

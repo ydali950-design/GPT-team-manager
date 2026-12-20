@@ -23,6 +23,7 @@ from .sub2_quota import measure_oauth_for_push
 
 
 REPAIR_STATES = {"needs_relogin", "pending_apply", "pending_verification"}
+_UNSET = object()
 _BLOCK_MESSAGES = {
     "multi_workspace": "同邮箱关联多个工作空间，按设置跳过自愈",
     "missing_local": "未找到本地有效席位与账号，未自动导入",
@@ -97,6 +98,7 @@ class Sub2Healer:
         with self._lock:
             return {**self._state,
                     "enabled": self.settings.get_bool("SUB2_AUTO_PATROL", False),
+                    "enable_scheduling": self.settings.get_bool("SUB2_HEAL_ENABLE_SCHEDULING", False),
                     "interval_seconds": self.settings.get_int("SUB2_PATROL_INTERVAL", 300, minimum=60, maximum=3600),
                     "concurrency": self.settings.get_int("SUB2_HEAL_CONCURRENCY", 3, minimum=1, maximum=8)}
 
@@ -134,14 +136,19 @@ class Sub2Healer:
                 "missing_error": missing_error or ("请先同步诊断，确认远端完整列表" if remote is None else ""),
                 "mapping_ready": remote is not None}
 
-    def configure(self, *, enabled, interval_seconds, concurrency):
+    def configure(self, *, enabled, interval_seconds, concurrency, enable_scheduling=_UNSET):
         if type(enabled) is not bool or type(interval_seconds) is not int or not 60 <= interval_seconds <= 3600:
             raise ValueError("巡检开关须为布尔值，间隔须为60–3600秒整数")
         if type(concurrency) is not int or not 1 <= concurrency <= 8:
             raise ValueError("自愈并发须为1–8整数")
-        self.settings.update_env({"SUB2_AUTO_PATROL": "1" if enabled else "0",
-                                  "SUB2_PATROL_INTERVAL": str(interval_seconds),
-                                  "SUB2_HEAL_CONCURRENCY": str(concurrency)})
+        if enable_scheduling is not _UNSET and type(enable_scheduling) is not bool:
+            raise ValueError("自愈成功后启用调度须为布尔值")
+        updates = {"SUB2_AUTO_PATROL": "1" if enabled else "0",
+                   "SUB2_PATROL_INTERVAL": str(interval_seconds),
+                   "SUB2_HEAL_CONCURRENCY": str(concurrency)}
+        if enable_scheduling is not _UNSET:
+            updates["SUB2_HEAL_ENABLE_SCHEDULING"] = "1" if enable_scheduling else "0"
+        self.settings.update_env(updates)
         self._wake.set()
         self.db.notify_change()
         return self.status()
@@ -824,6 +831,47 @@ class Sub2Healer:
         # Multi-space identities are rejected by the probe. Only this verified paid space is harvested.
         return login(checkpoint())
 
+    def _enable_healed_scheduling(self, client, cfg, sid, record, seat, details):
+        """Called only after explicit liveness success; enable the same verified identity."""
+        remote = self._fresh_identity(client, cfg, sid, record)
+
+        def read_detail():
+            detail = client.get_account(sid)
+            details.append(detail)
+            row = self._classify(detail)
+            if (detail.get("platform") != "openai" or detail.get("type") != "oauth"
+                    or row["remote_id"] != sid or row["email"] != record["email"]
+                    or row["workspace_id"] != record["workspace_id"] or not row["plus_identity_valid"]):
+                raise ProtocolError("启用调度时远端身份已改变", code="identity_mismatch", retryable=False)
+            if row["health"] != "healthy" or type(detail.get("schedulable")) is not bool:
+                raise ProtocolError("验活后远端健康状态或调度状态未确认，未启用调度", code="sub2_schedule_unverified")
+            return row
+
+        row = read_detail()
+
+        def eligible():
+            if self._cancelled(cfg) or not self.settings.get_bool("SUB2_HEAL_ENABLE_SCHEDULING", False):
+                return False
+            seats, multi = self._inventory(remote)
+            blocked, current, _ = self._resolve(row, seats, multi, remote)
+            if blocked:
+                raise ProtocolError(_BLOCK_MESSAGES[blocked], code=blocked, retryable=False)
+            if (current["id"] != seat["id"] or current["sub2_account_id"] != sid
+                    or heal_credential_hash(current) != heal_credential_hash(seat)):
+                raise ProtocolError("启用调度前本地凭证或映射已改变", code="identity_mismatch", retryable=False)
+            return True
+
+        if not eligible():
+            raise ProtocolError("任务已停止或配置已改变，未继续启用调度", code="sub2_schedule_cancelled")
+        if not row["schedulable"]:
+            client.set_schedulable(sid, True, before_request=eligible)
+            row = read_detail()
+            if not row["schedulable"]:
+                raise ProtocolError("远端未确认调度已启用，等待重试", code="sub2_schedule_unverified")
+        if not eligible():
+            raise ProtocolError("任务已停止或配置已改变，请重新核对调度状态", code="sub2_schedule_cancelled")
+        return True
+
     def _repair(self, sid, record, account, cfg):
         source = cfg.api_base.strip().rstrip("/")
         phase = record["state"]
@@ -986,8 +1034,24 @@ class Sub2Healer:
                     message="凭证已更新，验活未完成：" + self._safe(exc, cfg, account, seat, oauth, *details))
                 return "failed"
             if result["ok"] is True:
+                schedulable = row["schedulable"]
+                message = "凭证已更新，验证通过"
+                if self.settings.get_bool("SUB2_HEAL_ENABLE_SCHEDULING", False):
+                    try:
+                        schedulable = self._enable_healed_scheduling(client, cfg, sid, record, seat, details)
+                    except Exception as exc:
+                        if getattr(exc, "code", "") in _BLOCK_MESSAGES or getattr(exc, "code", "") == "sub2_account_not_found":
+                            raise
+                        self._check_admin_error(exc)
+                        self.db.save_sub2_heal_record(source, sid, state="pending_verification",
+                            next_attempt_at=self._clock() + 900,
+                            message="凭证验证通过，启用调度未完成：" + self._safe(exc, cfg, account, seat, oauth, *details))
+                        return "skipped" if self._cancelled(cfg) else "failed"
+                    message += "，调度已启用"
+                elif not schedulable:
+                    message += "（保持停用）"
                 self.db.save_sub2_heal_record(source, sid, state="healthy", next_attempt_at=0, last_healed_at=utc_now(),
-                    message="凭证已更新，验证通过" + ("（保持停用）" if not row["schedulable"] else ""),
+                    message=message, schedulable=int(schedulable),
                     recovery_code="", recovery_attempts=0, recovery_credential_hash="")
                 return "succeeded"
             if (not account.get("_plus_pool") and result.get("auth_error_code") == "token_revoked"

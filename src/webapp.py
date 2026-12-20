@@ -1573,7 +1573,8 @@ def create_app(
             return jsonify({"ok": False, "error": "配置必须是对象"}), 400
         try:
             state = healer.configure(enabled=body.get("enabled"), interval_seconds=body.get("interval_seconds"),
-                                     concurrency=body.get("concurrency"))
+                                     concurrency=body.get("concurrency"),
+                                     **({"enable_scheduling": body["enable_scheduling"]} if "enable_scheduling" in body else {}))
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": True, "healer": state})
