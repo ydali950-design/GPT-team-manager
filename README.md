@@ -73,7 +73,7 @@
 - **校验并修复映射**：同步诊断后，在「映射冲突」中勾选账号。只有旧远端 ID 已明确不存在、远端邮箱与精确 Workspace ID 唯一匹配，且实时成员查询确认该账号仍是对应空间的有效成员时，才更新本地绑定。若全员账号主映射已经等于当前唯一远端记录，只修复对应空间席位的旧绑定并保留主映射；主映射指向其他远端记录仍需人工核对。读取成员使用该空间现有入口，最多尝试三个入口，不刷新凭证或重新登录；无法核验则保留原绑定。远端重复记录保留原绑定，多余记录标记跳过；同邮箱多空间、本地已删除或踢出的账号仍跳过。此操作不创建或更新远端账号，不进行验活推理。
 - 映射修复只处理明确勾选的远端 ID，自动巡检不会执行。修复前在 `logs/sub2-mapping-repair/<run_id>/before.json` 保存只含映射字段的备份，结果写入同目录 `results.json`；备份不包含密码、2FA 或 Token。`sub2_mapping_audit` 原子记录旧 ID、新 ID 和主账号字段是否同步更新，不保存 Token。`GET /api/sub2/healer/mapping-audit?run_id=<run_id>` 可读取审计记录。运维需要回滚时，先暂停业务，通过 `AccountDB.rollback_sub2_mapping(audit_id, source)` 逐条条件回滚；身份或绑定已变化、已删除或踢出时返回 `False`，不会覆盖后续改动。不要用整库恢复覆盖上线后业务数据。
 
-更新会自动新增 `sub2_heal_records` 表，并兼容添加 `recovery_code`、`recovery_attempts` 字段，保存诊断、冷却、撤销修复次数和恢复阶段，不在该表保存 Token。部署前备份现有数据库与配置；通过 aaPanel 更新并重启本项目即可，不需要改动 Nginx 或增加缓存。上游工作流来源与 MIT 声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+更新会自动新增 `sub2_heal_records` 表，并兼容添加 `recovery_code`、`recovery_attempts`、`recovery_credential_hash` 字段，保存诊断、冷却、撤销修复次数、恢复阶段和凭证版本摘要，不在该表保存 Token。重试绑定原席位及凭证版本，期间身份或凭证被替换则停止续推。部署前备份现有数据库与配置；通过 aaPanel 更新并重启本项目即可，不需要改动 Nginx 或增加缓存。上游工作流来源与 MIT 声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ---
 

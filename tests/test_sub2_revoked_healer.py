@@ -15,7 +15,9 @@ REVOKED = 'API returned 401: ' + json.dumps({'error': {
 
 
 @pytest.fixture
-def revoked(case):
+def revoked(case, monkeypatch):
+    for key in ('SMS_MODE', 'SUB2API_API_BASE'):
+        monkeypatch.delenv(key, raising=False)
     case.fake.rows[0]['error_message'] = REVOKED
     case.healer._workspace_probe = Mock(return_value=dict(email=EMAIL, workspace_id='space-a', seats_used=5, seats_entitled=5))
     case.healer.scheduler._sms_client_factory = Mock()
@@ -294,3 +296,116 @@ def test_existing_errors_do_not_enter_team_recovery(revoked, error):
     c.healer._workspace_probe.assert_not_called()
     c.healer.scheduler._sms_client_factory.assert_not_called()
     assert state(c)['recovery_code'] == ''
+
+
+@pytest.mark.parametrize('replace_id', [False, True])
+def test_recovery_does_not_rebind_to_replaced_credentials_across_scan(revoked, replace_id):
+    c = revoked
+    c.fake.apply_error = TimeoutError('apply timeout')
+    assert run(c)['failed'] == 1
+    original = c.db.list_sub2_heal_records(c.healer._source())[0]
+    with c.db._conn() as conn:
+        conn.execute('UPDATE seat_credentials SET id=?,access_token=?,refresh_token=? WHERE id=?',
+                     ('replacement-id' if replace_id else c.cid, 'replacement-at', 'replacement-rt', c.cid))
+    c.fake.apply_error = None
+    c.clock.now += 901
+    assert run(c)['skipped'] == 1
+    assert not c.fake.applied and state(c)['state'] == 'identity_mismatch'
+    saved = c.db.list_sub2_heal_records(c.healer._source())[0]
+    assert saved['cred_id'] == c.cid and saved['recovery_credential_hash'] == original['recovery_credential_hash']
+    assert 'recovery_credential_hash' not in state(c)
+    assert c.healer._oauth_fetcher.call_count == 2
+
+
+def test_changed_credential_during_final_login_is_not_overwritten(revoked):
+    c = revoked
+    def login(**kwargs):
+        if c.healer._oauth_fetcher.call_count == 2:
+            c.db.upsert_seat_credential(EMAIL, 'space-a', access_token='externally-rotated')
+        return oauth()
+    c.healer._oauth_fetcher.side_effect = login
+    assert run(c)['failed'] == 1
+    assert not c.fake.applied
+    assert c.db.get_seat_credential(c.cid, include_secrets=True)['access_token'] == 'externally-rotated'
+
+
+@pytest.mark.parametrize('change', ['stop', 'target', 'mode', 'uppercase_mode'])
+def test_sms_is_not_submitted_after_preflight_changes(revoked, change):
+    c = revoked
+    original_list = c.fake.list_accounts
+    def changed_list():
+        result = original_list()
+        if change == 'stop':
+            c.healer.stop()
+        elif change == 'target':
+            c.settings.update_env({'SUB2API_API_BASE': 'https://other.example.test'})
+        else:
+            c.settings.update_env({'SMS_MODE': 'PROTOCOL_ONLY' if change == 'uppercase_mode' else 'protocol_only'})
+        return result
+    def login(**kwargs):
+        c.fake.list_accounts = changed_list
+        raise ProtocolError('phone required', code='phone_required')
+    c.healer._oauth_fetcher.side_effect = login
+    run(c)
+    c.healer.scheduler._sms_client_factory.assert_not_called()
+    assert not c.fake.applied
+
+
+def test_stop_during_sms_client_creation_prevents_submission(revoked):
+    c = revoked
+    c.healer._oauth_fetcher.side_effect = ProtocolError('phone required', code='phone_required')
+    sms = Mock()
+    def factory(cfg):
+        c.healer.stop()
+        return sms
+    c.healer.scheduler._sms_client_factory.side_effect = factory
+    assert run(c)['phase'] == 'stopped'
+    sms.verify_account_and_fetch_oauth.assert_not_called()
+    sms.close.assert_called_once()
+
+
+def test_new_revocation_overrides_old_pending_verification(revoked):
+    c = revoked
+    c.db.save_sub2_heal_record(c.healer._source(), '101', email=EMAIL, workspace_id='space-a',
+                              cred_id=c.cid, state='pending_verification')
+    c.fake.test_result = dict(ok=False, health='needs_relogin', message='401 invalid_grant')
+    assert run(c)['failed'] == 1
+    assert c.healer._oauth_fetcher.call_count == 2
+    c.healer._workspace_probe.assert_called_once()
+    assert state(c)['recovery_attempts'] == 1
+
+
+def test_reread_account_material_is_redacted_from_later_login_error(revoked):
+    c = revoked
+    secret = 'rotated-private-password'
+    def login(**kwargs):
+        if c.healer._oauth_fetcher.call_count == 1:
+            c.db.update_fields(c.aid, password=secret)
+            return oauth()
+        assert kwargs['password'] == secret
+        raise ProtocolError('login failed ' + secret, code='network_error')
+    c.healer._oauth_fetcher.side_effect = login
+    assert run(c)['failed'] == 1
+    assert secret not in str(c.healer.snapshot())
+    assert secret not in str(c.db.list_sub2_heal_records(c.healer._source()))
+
+
+def test_real_refresh_revocation_enters_bounded_flow(revoked, monkeypatch):
+    from teamctl.vendor import oauth_protocol
+    c = revoked
+    c.fake.rows[0]['error_message'] = '401 invalid_grant'
+    transport = Mock()
+    transport._common_headers.return_value = {}
+    transport.post.return_value = SimpleNamespace(status_code=401, text=json.dumps({'error': {'code': 'token_revoked'}}))
+    monkeypatch.setattr(oauth_protocol, 'ProtocolSession', Mock(return_value=transport))
+    c.healer._token_refresher = oauth_protocol.refresh_oauth_token
+    c.healer._oauth_fetcher.side_effect = ProtocolError('phone required', code='phone_required')
+    c.settings.update_env({'SMS_MODE': 'protocol_only'})
+    c.fake.test_result = dict(ok=False, health='needs_relogin', auth_error_code='token_revoked', message=REVOKED)
+    for _ in range(4):
+        assert run(c)['failed'] == 1
+        c.clock.now += 901
+    assert c.healer._oauth_fetcher.call_count == 2
+    assert state(c)['recovery_code'] == 'token_revoked' and state(c)['recovery_attempts'] == 2
+    c.healer.scheduler._sms_client_factory.assert_not_called()
+    assert not c.fake.applied

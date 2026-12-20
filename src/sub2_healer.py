@@ -15,7 +15,7 @@ from collections import Counter
 
 from teamctl.vendor.oauth_protocol import CodexOAuthResult, ProtocolError
 
-from .db import utc_now
+from .db import utc_now, heal_credential_hash
 from .sub2_bridge import Sub2ApiClient, classify_sub2_account, safe_sub2_error
 from .team_bridge import read_workspace_members_for_mapping
 from .plus_service import PlusService
@@ -107,7 +107,7 @@ class Sub2Healer:
     def snapshot(self):
         records = self.db.list_sub2_heal_records(self._source()) if self._source() else []
         now = self._clock()
-        rows = [{k: v for k, v in row.items() if k != "source"} for row in records]
+        rows = [{k: v for k, v in row.items() if k not in {"source", "recovery_credential_hash"}} for row in records]
         for row in rows:
             row["can_heal"] = row["state"] in REPAIR_STATES and row["next_attempt_at"] <= now
             row["schedulable"] = bool(row["schedulable"])
@@ -549,13 +549,24 @@ class Sub2Healer:
             same = old.get("email") == row["email"] and old.get("workspace_id") == row["workspace_id"]
             recovery_code = old.get("recovery_code", "") if same else ""
             attempts = old.get("recovery_attempts", 0) if same else 0
+            version = old.get("recovery_credential_hash", "") if same else ""
+            cred_id = old.get("cred_id", "") if recovery_code else (seat["id"] if seat else "")
+            new_revocation = False
             if account and account.get("_plus_pool"):
-                recovery_code, attempts = "", 0
+                recovery_code, attempts, version = "", 0, ""
+                cred_id = seat["id"] if seat else ""
             elif account and row.get("auth_error_code") == "token_revoked":
+                new_revocation = not recovery_code
+                if new_revocation and seat:
+                    version = heal_credential_hash(seat)
                 recovery_code = "token_revoked"
+            if not blocked and recovery_code and (seat["id"] != cred_id or version != heal_credential_hash(seat)):
+                blocked = "identity_mismatch"
+                state = blocked
             if not blocked and recovery_code and row["health"] not in {"rate_limited", "deactivated"}:
                 state = "needs_relogin" if attempts < 2 else "pending_verification"
-            if not blocked and same and old.get("state") in {"pending_apply", "pending_verification"}:
+            if (not blocked and same and old.get("state") in {"pending_apply", "pending_verification"}
+                    and not (new_revocation and old["state"] == "pending_verification")):
                 state = old["state"]
             message = _BLOCK_MESSAGES.get(blocked, row["error"])
             if state in {"pending_apply", "pending_verification"}:
@@ -563,10 +574,10 @@ class Sub2Healer:
             elif not blocked and recovery_code and state == "needs_relogin":
                 message = "凭证明确撤销，等待重新登录并只读校验空间"
             self.db.save_sub2_heal_record(source, row["remote_id"], email=row["email"], workspace_id=row["workspace_id"],
-                cred_id=seat["id"] if seat else "", state=state, message=message, schedulable=int(row["schedulable"]),
+                cred_id=cred_id, state=state, message=message, schedulable=int(row["schedulable"]),
                 next_attempt_at=old.get("next_attempt_at", 0) if same else 0,
                 last_healed_at=old.get("last_healed_at", "") if same else "",
-                recovery_code=recovery_code, recovery_attempts=attempts)
+                recovery_code=recovery_code, recovery_attempts=attempts, recovery_credential_hash=version)
         seen = {r["remote_id"] for r in remote}
         for sid in previous.keys() - seen:
             self.db.save_sub2_heal_record(source, sid, state="remote_deleted", message=_BLOCK_MESSAGES["remote_deleted"])
@@ -719,22 +730,30 @@ class Sub2Healer:
     def _recover_revoked_team(self, client, cfg, sid, record, account, details):
         """Fresh login/optional phone verification, read-only proof, then fresh scoped OAuth."""
         source = cfg.api_base.strip().rstrip("/")
-        def checkpoint():
+        def ensure_active():
             if self._cancelled(cfg):
                 raise ProtocolError("撤销凭证修复已停止", code="sub2_cancelled", retryable=False)
+
+        def checkpoint():
+            ensure_active()
             current = self._fresh_identity(client, cfg, sid, record)
+            ensure_active()
             row = next(r for r in current if r["remote_id"] == sid)
             seats, multi = self._inventory(current)
             blocked, seat, local = self._resolve(row, seats, multi, current)
             if blocked:
                 raise ProtocolError(_BLOCK_MESSAGES[blocked], code=blocked, retryable=False)
             if (local.get("_plus_pool") or not row["plus_identity_valid"]
-                    or seat["id"] != record["cred_id"]):
+                    or seat["id"] != record["cred_id"]
+                    or (record.get("recovery_credential_hash") and record["recovery_credential_hash"] != heal_credential_hash(seat))):
                 raise ProtocolError("撤销修复的账号或空间身份已改变", code="identity_mismatch", retryable=False)
             if row["health"] in {"rate_limited", "deactivated"}:
                 raise ProtocolError("账号限流或停用，暂停撤销修复", code="healing_paused", retryable=False)
             if not local.get("password") or not local.get("totp_secret"):
                 raise ProtocolError("撤销修复需要账密2FA", code="missing_material", retryable=False)
+            record["recovery_credential_hash"] = heal_credential_hash(seat)
+            details.append(local)
+            ensure_active()
             return local
 
         account = checkpoint()
@@ -742,10 +761,12 @@ class Sub2Healer:
             raise ProtocolError("撤销修复已达两次重登上限，请人工检查", code="recovery_exhausted", retryable=False)
         record["recovery_attempts"] = record.get("recovery_attempts", 0) + 1
         self.db.save_sub2_heal_record(source, sid, state="needs_relogin", recovery_code="token_revoked",
-            recovery_attempts=record["recovery_attempts"], message="凭证明确撤销，正在重新登录")
+            recovery_attempts=record["recovery_attempts"], recovery_credential_hash=record["recovery_credential_hash"],
+            message="凭证明确撤销，正在重新登录")
         proxy = self.scheduler._pick_proxy()
 
         def login(local):
+            ensure_active()
             result = self._oauth_fetcher(email=local["email"], password=local["password"],
                 totp_secret=local["totp_secret"], target_workspace_id=record["workspace_id"],
                 proxy=proxy, cancel_event=self._stop_event)
@@ -760,11 +781,16 @@ class Sub2Healer:
         try:
             login(account)
         except ProtocolError as exc:
-            if exc.code != "phone_required" or self.settings.get("SMS_MODE", "auto_on_phone") == "protocol_only":
+            if exc.code != "phone_required":
                 raise
             account = checkpoint()
+            if self.settings.get("SMS_MODE", "auto_on_phone").strip().lower() == "protocol_only":
+                raise
             sms = self.scheduler._sms_client_factory(self.scheduler.sms_config())
             try:
+                ensure_active()
+                if self.settings.get("SMS_MODE", "auto_on_phone").strip().lower() == "protocol_only":
+                    raise exc
                 outcome = sms.verify_account_and_fetch_oauth(email=account["email"], password=account["password"],
                     totp_secret=account["totp_secret"], force=True, cancel_event=self._stop_event)
                 details.append(outcome.oauth)
@@ -812,7 +838,8 @@ class Sub2Healer:
                                              message=self._safe(row["error"], cfg, detail, account, seat))
                 return "skipped"
             revoked_recovery = record.get("recovery_code") == "token_revoked" and not account.get("_plus_pool")
-            if revoked_recovery and (not row["plus_identity_valid"] or seat["id"] != record["cred_id"]):
+            if revoked_recovery and (not row["plus_identity_valid"] or seat["id"] != record["cred_id"]
+                    or record.get("recovery_credential_hash") != heal_credential_hash(seat)):
                 raise ProtocolError("撤销修复的账号或空间身份已改变", code="identity_mismatch", retryable=False)
             if phase == "needs_relogin" and row["health"] != "needs_relogin" and not revoked_recovery:
                 self.db.save_sub2_heal_record(source, sid, state=row["health"], message="远端状态已变化，已跳过重登")
@@ -866,6 +893,9 @@ class Sub2Healer:
                 phase = "pending_apply"
                 seat = (self.plus.store.get(seat["id"], include_secrets=True) if account.get("_plus_pool")
                         else self.db.get_seat_credential(seat["id"], include_secrets=True))
+                if record.get("recovery_code"):
+                    record["recovery_credential_hash"] = next(r["recovery_credential_hash"] for r in
+                        self.db.list_sub2_heal_records(source) if r["remote_id"] == sid)
             if self._cancelled(cfg):
                 return "skipped"
             if phase == "pending_apply":
@@ -884,7 +914,8 @@ class Sub2Healer:
                 if record.get("recovery_code") == "token_revoked" and not account.get("_plus_pool"):
                     current_row = next(r for r in current_remote if r["remote_id"] == sid)
                     if (not confirmed["plus_identity_valid"] or not current_row["plus_identity_valid"]
-                            or seat["id"] != record["cred_id"]):
+                            or seat["id"] != record["cred_id"]
+                            or record.get("recovery_credential_hash") != heal_credential_hash(seat)):
                         raise ProtocolError("回写前撤销修复身份已改变", code="identity_mismatch", retryable=False)
                 if confirmed["health"] in {"rate_limited", "deactivated"}:
                     self.db.save_sub2_heal_record(source, sid, state="pending_apply", next_attempt_at=self._clock() + 900,
@@ -919,7 +950,7 @@ class Sub2Healer:
             if result["ok"] is True:
                 self.db.save_sub2_heal_record(source, sid, state="healthy", next_attempt_at=0, last_healed_at=utc_now(),
                     message="凭证已更新，验证通过" + ("（保持停用）" if not row["schedulable"] else ""),
-                    recovery_code="", recovery_attempts=0)
+                    recovery_code="", recovery_attempts=0, recovery_credential_hash="")
                 return "succeeded"
             if (not account.get("_plus_pool") and result.get("auth_error_code") == "token_revoked"
                     and result.get("health") == "needs_relogin"):
@@ -929,9 +960,10 @@ class Sub2Healer:
                            "凭证仍被撤销，已达两次重登上限；仅重试验活，请人工检查")
                 self.db.save_sub2_heal_record(source, sid, state=phase, recovery_code="token_revoked",
                     recovery_attempts=attempts, next_attempt_at=0 if attempts == 0 else self._clock() + 900,
-                    message=message)
+                    recovery_credential_hash=heal_credential_hash(seat), message=message)
                 if attempts == 0 and not self._cancelled(cfg):
-                    record = {**record, "state": phase, "recovery_code": "token_revoked"}
+                    record = {**record, "state": phase, "recovery_code": "token_revoked",
+                              "recovery_credential_hash": heal_credential_hash(seat)}
                     return self._repair(sid, record, account, cfg)
                 return "failed"
             # Verification failures never immediately replay credential work.

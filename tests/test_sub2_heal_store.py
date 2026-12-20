@@ -97,12 +97,14 @@ def test_revocation_intent_and_attempts_survive_credential_phases_and_restart(st
         row = reopened.list_sub2_heal_records(SOURCE)[0]
         assert row["recovery_code"] == "token_revoked" and row["recovery_attempts"] == 1
         assert row["state"] == "pending_verification"
+        assert len(row["recovery_credential_hash"]) == 64
     finally:
         reopened.close()
 
 
 @pytest.mark.parametrize("fields", [dict(recovery_code="invalid_grant"), dict(recovery_attempts=-1),
-                                   dict(recovery_attempts=True), dict(recovery_attempts=3)])
+                                   dict(recovery_attempts=True), dict(recovery_attempts=3),
+                                   dict(recovery_credential_hash='token'), dict(recovery_credential_hash=None)])
 def test_invalid_recovery_metadata_is_rejected(stored, fields):
     db, _, _ = stored
     with pytest.raises(ValueError):
@@ -126,5 +128,6 @@ def test_old_diagnostic_schema_is_migrated_without_changing_existing_record(tmp_
         row = db.list_sub2_heal_records(SOURCE)[0]
         assert row['state'] == 'pending_verification' and row['message'] == 'keep' and row['updated_at'] == 'before'
         assert row['recovery_code'] == '' and row['recovery_attempts'] == 0
+        assert row['recovery_credential_hash'] == ''
     finally:
         db.close()

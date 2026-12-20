@@ -40,6 +40,14 @@ def account_id_for_email(email: str) -> str:
     return hashlib.sha256(email.strip().casefold().encode("utf-8")).hexdigest()[:24]
 
 
+def heal_credential_hash(seat) -> str:
+    """Bind a recovery stage to an exact credential version without storing tokens twice."""
+    fields = ("id", "email", "workspace_id", "access_token", "refresh_token", "id_token",
+              "expires_at", "last_refresh", "plan_type")
+    return hashlib.sha256(json.dumps([seat[key] for key in fields], ensure_ascii=True,
+                                    separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def seat_cred_id(email: str, workspace_id: str) -> str:
     raw = f"{email.strip().casefold()}:{workspace_id.strip().casefold()}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -488,6 +496,8 @@ class AccountDB:
                 conn.execute("ALTER TABLE sub2_heal_records ADD COLUMN recovery_code TEXT NOT NULL DEFAULT ''")
             if "recovery_attempts" not in heal_cols:
                 conn.execute("ALTER TABLE sub2_heal_records ADD COLUMN recovery_attempts INTEGER NOT NULL DEFAULT 0")
+            if "recovery_credential_hash" not in heal_cols:
+                conn.execute("ALTER TABLE sub2_heal_records ADD COLUMN recovery_credential_hash TEXT NOT NULL DEFAULT ''")
             conn.commit()
             self._initialized = True
 
@@ -510,7 +520,7 @@ class AccountDB:
 
     def save_sub2_heal_record(self, source: str, remote_id: str, **fields: Any) -> None:
         allowed = {"email", "workspace_id", "cred_id", "state", "message", "schedulable",
-                   "next_attempt_at", "last_healed_at", "recovery_code", "recovery_attempts"}
+                   "next_attempt_at", "last_healed_at", "recovery_code", "recovery_attempts", "recovery_credential_hash"}
         if not source or not remote_id or set(fields) - allowed:
             raise ValueError("Invalid Sub2 healing record")
         if "recovery_code" in fields and fields["recovery_code"] not in ("", "token_revoked"):
@@ -518,6 +528,9 @@ class AccountDB:
         if "recovery_attempts" in fields and (type(fields["recovery_attempts"]) is not int
                                              or not 0 <= fields["recovery_attempts"] <= 2):
             raise ValueError("Invalid recovery attempts")
+        if "recovery_credential_hash" in fields and (not isinstance(fields["recovery_credential_hash"], str)
+                or (fields["recovery_credential_hash"] != "" and not re.fullmatch(r"[0-9a-f]{64}", fields["recovery_credential_hash"]))):
+            raise ValueError("Invalid recovery credential version")
         values = {**fields, "updated_at": utc_now()}
         with self._write_lock, self._conn() as conn:
             names = list(values)
@@ -673,11 +686,14 @@ class AccountDB:
                 return False
             account = conn.execute("SELECT id FROM child_accounts WHERE email=?", (seat["email"],)).fetchone()
             record = conn.execute(
-                "SELECT email,workspace_id FROM sub2_heal_records WHERE source=? AND remote_id=?",
+                "SELECT * FROM sub2_heal_records WHERE source=? AND remote_id=?",
                 (source, remote_id),
             ).fetchone()
             if (account is None or record is None or record["email"] != seat["email"]
                     or record["workspace_id"] != seat["workspace_id"]):
+                return False
+            if record["recovery_code"] and (record["cred_id"] != cred_id or
+                    (record["recovery_credential_hash"] and record["recovery_credential_hash"] != heal_credential_hash(seat))):
                 return False
             now = utc_now()
             data = (oauth.access_token, oauth.refresh_token, oauth.id_token, oauth.expires_at,
@@ -691,9 +707,10 @@ class AccountDB:
                 "last_refresh=?,updated_at=? WHERE email=? AND team_account_id=?",
                 (*data, seat["email"], seat["workspace_id"]),
             )
+            version = heal_credential_hash(conn.execute("SELECT * FROM seat_credentials WHERE id=?", (cred_id,)).fetchone()) if record["recovery_code"] else ""
             conn.execute(
                 "UPDATE sub2_heal_records SET state='pending_apply',message='新凭证已保存，等待回写',"
-                "next_attempt_at=0,updated_at=? WHERE source=? AND remote_id=?", (now, source, remote_id),
+                "next_attempt_at=0,updated_at=?,recovery_credential_hash=? WHERE source=? AND remote_id=?", (now, version, source, remote_id),
             )
         self.notify_change()
         return True
@@ -727,12 +744,15 @@ class AccountDB:
                     or str(seat["sub2_account_id"] or "") not in ("", remote_id)):
                 return False
             record = conn.execute(
-                "SELECT email,workspace_id FROM sub2_heal_records WHERE source=? AND remote_id=?",
+                "SELECT * FROM sub2_heal_records WHERE source=? AND remote_id=?",
                 (source, remote_id),
             ).fetchone()
             account = conn.execute("SELECT id FROM child_accounts WHERE email=?", (seat["email"],)).fetchone()
             if (record is None or account is None or record["email"] != seat["email"]
                     or record["workspace_id"] != seat["workspace_id"]):
+                return False
+            if record["recovery_code"] and (record["cred_id"] != cred_id or
+                    record["recovery_credential_hash"] != heal_credential_hash(seat)):
                 return False
             now = utc_now()
             conn.execute("UPDATE seat_credentials SET sub2_account_id=?,sub2_status='active',sub2_error='',"
