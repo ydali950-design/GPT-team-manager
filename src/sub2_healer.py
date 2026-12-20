@@ -553,10 +553,7 @@ class Sub2Healer:
             version = old.get("recovery_credential_hash", "") if same else ""
             cred_id = old.get("cred_id", "") if recovery_code else (seat["id"] if seat else "")
             new_revocation = False
-            if account and account.get("_plus_pool"):
-                recovery_code, attempts, version = "", 0, ""
-                cred_id = seat["id"] if seat else ""
-            elif account and row.get("auth_error_code") == "token_revoked":
+            if account and not account.get("_plus_pool") and row.get("auth_error_code") == "token_revoked":
                 new_revocation = not recovery_code
                 if new_revocation and seat:
                     version = heal_credential_hash(seat)
@@ -573,7 +570,8 @@ class Sub2Healer:
             if state in {"pending_apply", "pending_verification"}:
                 message = old.get("message", "")
             elif not blocked and recovery_code and state == "needs_relogin":
-                message = "凭证明确撤销，等待重新登录并只读校验空间"
+                message = ("Plus 凭证明确撤销，等待独立重新登录" if account.get("_plus_pool") else
+                           "凭证明确撤销，等待重新登录并只读校验空间")
             self.db.save_sub2_heal_record(source, row["remote_id"], email=row["email"], workspace_id=row["workspace_id"],
                 cred_id=cred_id, state=state, message=message, schedulable=int(row["schedulable"]),
                 next_attempt_at=old.get("next_attempt_at", 0) if same else 0,
@@ -672,7 +670,9 @@ class Sub2Healer:
                     current = self.db.get_seat_credential(cred_id, include_secrets=True)
                     return (not self._cancelled(cfg) and current is not None
                             and all(current[k] == seat[k] for k in
-                                    ("email", "workspace_id", "sub2_account_id", "access_token", "refresh_token"))
+                                    ("id", "account_id", "email", "workspace_id", "seat_status",
+                                     "sub2_account_id", "created_at", "updated_at"))
+                            and heal_credential_hash(current) == heal_credential_hash(seat)
                             and any(row["cred_id"] == cred_id and row["can_push"] for row in self._missing_rows(remote)))
                 if not eligible():
                     return "skipped"
@@ -707,7 +707,7 @@ class Sub2Healer:
                     raise ValueError("远端创建后的身份核对失败，未写入本地映射，请同步核对")
                 if not self._unchanged(cfg):
                     raise ValueError("推送期间目标配置已变化，未绑定旧目标 ID，请同步核对")
-                if not self.db.bind_sub2_missing_account(seat, sid):
+                if not eligible() or not self.db.bind_sub2_missing_account(seat, sid):
                     raise ValueError("远端已创建，但本地账号已变化，未覆盖新数据，请同步核对")
                 return "succeeded"
         except Exception as exc:
@@ -849,10 +849,11 @@ class Sub2Healer:
                                              message=self._safe(row["error"], cfg, detail, account, seat))
                 return "skipped"
             revoked_recovery = record.get("recovery_code") == "token_revoked" and not account.get("_plus_pool")
-            if revoked_recovery and (not row["plus_identity_valid"] or seat["id"] != record["cred_id"]
+            plus_revoked = record.get("recovery_code") == "token_revoked" and account.get("_plus_pool")
+            if (revoked_recovery or plus_revoked) and (not row["plus_identity_valid"] or seat["id"] != record["cred_id"]
                     or record.get("recovery_credential_hash") != heal_credential_hash(seat)):
                 raise ProtocolError("撤销修复的账号或空间身份已改变", code="identity_mismatch", retryable=False)
-            if phase == "needs_relogin" and row["health"] != "needs_relogin" and not revoked_recovery:
+            if phase == "needs_relogin" and row["health"] != "needs_relogin" and not (revoked_recovery or plus_revoked):
                 self.db.save_sub2_heal_record(source, sid, state=row["health"], message="远端状态已变化，已跳过重登")
                 return "skipped"
             if self._cancelled(cfg):
@@ -861,7 +862,12 @@ class Sub2Healer:
                 oauth = self._recover_revoked_team(client, cfg, sid, record, account, details)
             elif not revoked_recovery and (phase == "needs_relogin" or (phase == "pending_verification" and row["health"] == "needs_relogin")):
                 proxy = self.scheduler._pick_proxy()
-                if seat.get("refresh_token"):
+                if plus_revoked:
+                    if record.get("recovery_attempts", 0) >= 2:
+                        return "skipped"
+                    record["recovery_attempts"] = record.get("recovery_attempts", 0) + 1
+                    self.db.save_sub2_heal_record(source, sid, recovery_attempts=record["recovery_attempts"])
+                if seat.get("refresh_token") and not plus_revoked:
                     try:
                         oauth = self._token_refresher(refresh_token=seat["refresh_token"], fallback_email=account["email"],
                                                       proxy=proxy, cancel_event=self._stop_event)
@@ -942,7 +948,10 @@ class Sub2Healer:
                     return "skipped"
                 if (heal_credential_hash(seat) != heal_credential_hash(measured_seat)
                         or seat["sub2_account_id"] != measured_seat["sub2_account_id"]
-                        or (account.get("_plus_pool") and seat["revision"] != measured_seat["revision"])):
+                        or (account.get("_plus_pool") and any(seat[key] != measured_seat[key]
+                            for key in ("id", "revision")))
+                        or (not account.get("_plus_pool") and any(seat[key] != measured_seat[key]
+                            for key in ("id", "account_id", "email", "workspace_id", "seat_status", "created_at", "updated_at")))):
                     raise ProtocolError("测额度后凭证或映射已改变，停止回写", code="identity_mismatch", retryable=False)
                 if record.get("recovery_code") == "token_revoked" and not account.get("_plus_pool"):
                     current_row = next(r for r in current_remote if r["remote_id"] == sid)
@@ -1004,7 +1013,7 @@ class Sub2Healer:
         except Exception as exc:
             self._check_admin_error(exc)
             code = getattr(exc, "code", "")
-            if code == "token_revoked" and phase == "pending_apply" and not account.get("_plus_pool"):
+            if code == "token_revoked" and phase == "pending_apply" and not self._cancelled(cfg):
                 attempts = record.get("recovery_attempts", 0)
                 state = "needs_relogin" if attempts < 2 else "pending_apply"
                 self.db.save_sub2_heal_record(source, sid, state=state, recovery_code="token_revoked",

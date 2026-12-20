@@ -28,6 +28,7 @@ def measure_oauth_for_push(oauth, *, quota_fn, proxy="", expected_plan="paid", c
     try:
         quota = quota_fn(access_token=oauth.access_token, chatgpt_account_id=oauth.account_id, proxy=proxy)
     except Exception as exc:
+        check_stop()
         message = safe_sub2_error(exc, secrets=[oauth.access_token, oauth.refresh_token, oauth.id_token])
         raise ProtocolError("推送前测额度失败：" + message, code=getattr(exc, "code", "quota_network_error"),
                             status=getattr(exc, "status", None), retryable=getattr(exc, "retryable", True)) from None

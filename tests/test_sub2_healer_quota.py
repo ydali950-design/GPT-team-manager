@@ -161,3 +161,86 @@ def test_quota_transport_retains_only_explicit_revocation_before_truncation(monk
     with pytest.raises(ProtocolError) as err:
         team_bridge.query_codex_quota(access_token='test-at', chatgpt_account_id='space-a')
     assert err.value.code == code and err.value.status == 401
+
+
+@pytest.mark.parametrize('change', ['account_id', 'created_at', 'updated_at', 'recreate'])
+def test_full_seat_version_checked_after_remote_reread(case, change):
+    previous = case.fake.list_accounts
+    changed = False
+    def remote():
+        nonlocal changed
+        if case.healer.matrix._quota_fn.called and not changed:
+            changed = True
+            with case.db._write_lock, case.db._conn() as conn:
+                if change == 'recreate':
+                    seat = dict(conn.execute('SELECT * FROM seat_credentials WHERE id=?', (case.cid,)).fetchone())
+                    conn.execute('DELETE FROM seat_credentials WHERE id=?', (case.cid,))
+                    seat['created_at'] = '2099-01-01T00:00:00Z'
+                    conn.execute('INSERT INTO seat_credentials (' + ','.join(seat) + ') VALUES (' +
+                                 ','.join('?' for _ in seat) + ')', tuple(seat.values()))
+                else:
+                    conn.execute(f'UPDATE seat_credentials SET {change}=? WHERE id=?', ('changed', case.cid))
+        return previous()
+    case.fake.list_accounts = remote
+    assert run(case)['failed'] == 1
+    assert not case.fake.applied and state(case)['state'] == 'identity_mismatch'
+
+
+def test_cancel_and_revocation_does_not_schedule_relogin(case):
+    def quota(**kw):
+        case.healer.stop()
+        raise ProtocolError('revoked', code='token_revoked', status=401)
+    case.healer.matrix._quota_fn.side_effect = quota
+    assert run(case)['skipped'] == 1
+    assert state(case)['state'] == 'pending_apply' and state(case)['recovery_code'] == ''
+    assert not case.fake.applied
+
+
+@pytest.mark.parametrize('network', [False, True])
+def test_quota_transport_redacts_full_token_before_truncating(monkeypatch, network):
+    token = 'SYNTHETIC-SECRET-' * 40
+    session, context = MagicMock(), MagicMock()
+    context.__enter__.return_value = session
+    if network:
+        session.get.side_effect = RuntimeError(token)
+    else:
+        session.get.return_value = SimpleNamespace(status_code=401,
+            text=json.dumps({'error': {'message': token, 'code': 'token_revoked'}}))
+    monkeypatch.setattr(team_bridge, '_cffi_session', lambda: context)
+    with pytest.raises(ProtocolError) as err:
+        team_bridge.query_codex_quota(access_token=token, chatgpt_account_id='space-a')
+    assert token[:30] not in str(err.value)
+    assert err.value.code == ('quota_network_error' if network else 'token_revoked')
+
+
+@pytest.mark.parametrize('remote_healthy', [False, True])
+def test_plus_quota_revocation_relogs_only_plus_and_resumes(plus, remote_healthy):
+    assert run_plus(plus, 'oauth')['succeeded'] == 1
+    plus.healer._oauth_fetcher.reset_mock()
+    plus.healer._workspace_probe = Mock(side_effect=AssertionError('no Team probe'))
+    plus.healer.scheduler._sms_client_factory = Mock(side_effect=AssertionError('no Team SMS'))
+    plus.healer.matrix._quota_fn.side_effect = ProtocolError('revoked', code='token_revoked', status=401)
+    assert run_plus(plus, 'heal')['failed'] == 1
+    assert state(plus)['state'] == 'needs_relogin' and not plus.fake.applied
+    plus.clock.now += 901
+    if remote_healthy:
+        plus.fake.rows[0].update(status='active', error_message='')
+    plus.healer.matrix._quota_fn.side_effect = None
+    assert run_plus(plus, 'heal')['succeeded'] == 1
+    plus.healer._oauth_fetcher.assert_called_once()
+    assert plus.healer._oauth_fetcher.call_args.kwargs['target_workspace_id'] == 'personal-a'
+    plus.healer._workspace_probe.assert_not_called()
+    plus.healer.scheduler._sms_client_factory.assert_not_called()
+    assert state(plus)['recovery_code'] == ''
+
+
+def test_plus_repeated_quota_revocation_caps_fresh_logins(plus):
+    assert run_plus(plus, 'oauth')['succeeded'] == 1
+    plus.healer._oauth_fetcher.reset_mock()
+    plus.healer.matrix._quota_fn.side_effect = ProtocolError('revoked', code='token_revoked', status=401)
+    for _ in range(5):
+        assert run_plus(plus, 'heal')['succeeded'] == 0
+        plus.clock.now += 901
+    assert plus.healer._oauth_fetcher.call_count == 2
+    assert state(plus)['state'] == 'pending_apply' and state(plus)['recovery_attempts'] == 2
+    assert not plus.fake.applied

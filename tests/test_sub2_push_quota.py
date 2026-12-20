@@ -70,3 +70,14 @@ def test_measurement_error_preserves_classification_and_redacts_credential():
         measure_oauth_for_push(oauth(), quota_fn=measure)
     assert err.value.code == "token_revoked" and err.value.status == 401 and not err.value.retryable
     assert all(token not in str(err.value) for token in ("new-at", "new-rt", "new-id"))
+
+
+@pytest.mark.parametrize("code", ["quota_network_error", "token_revoked"])
+def test_cancel_during_failed_query_takes_precedence(code):
+    stop = threading.Event()
+    def query(**kw):
+        stop.set()
+        raise ProtocolError("failed", code=code, status=401)
+    with pytest.raises(ProtocolError) as err:
+        measure_oauth_for_push(oauth(), quota_fn=query, cancel_event=stop)
+    assert err.value.code == "sub2_cancelled"

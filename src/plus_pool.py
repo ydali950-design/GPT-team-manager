@@ -6,7 +6,7 @@ from typing import Any
 
 from teamctl.vendor.oauth_protocol import CodexOAuthResult
 
-from .db import AccountDB, _is_ignorable_import_line, account_id_for_email, parse_account_line_full, utc_now
+from .db import AccountDB, _is_ignorable_import_line, account_id_for_email, parse_account_line_full, utc_now, heal_credential_hash
 from .sub2_bridge import safe_sub2_error
 
 
@@ -204,7 +204,8 @@ class PlusPoolStore:
         if (record is None or record["state"] == "locally_deleted"
                 or record["email"].strip().casefold() != row["email"] or not record["workspace_id"].strip()
                 or row["workspace_id"] not in ("", record["workspace_id"])
-                or record["cred_id"] not in ("", row["id"])):
+                or record["cred_id"] not in ("", row["id"])
+                or (record["recovery_code"] and record["recovery_credential_hash"] != heal_credential_hash(row))):
             return None
         return row, record
 
@@ -229,10 +230,12 @@ class PlusPoolStore:
                 "id_token": oauth.id_token, "expires_at": oauth.expires_at, "last_refresh": oauth.last_refresh or now,
                 "status": "pending_apply", "message": "新凭证已保存，等待回写",
             })
+            updated = conn.execute("SELECT * FROM plus_accounts WHERE id=?", (row["id"],)).fetchone()
+            version = heal_credential_hash(updated) if record["recovery_code"] else ""
             conn.execute(
                 "UPDATE sub2_heal_records SET cred_id=?,state='pending_apply',message='新凭证已保存，等待回写',"
-                "next_attempt_at=0,updated_at=? WHERE source=? AND remote_id=?",
-                (row["id"], now, source, remote_id),
+                "next_attempt_at=0,updated_at=?,recovery_credential_hash=? WHERE source=? AND remote_id=?",
+                (row["id"], now, version, source, remote_id),
             )
         self.db.notify_change()
         return True

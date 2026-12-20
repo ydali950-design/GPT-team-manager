@@ -1783,10 +1783,11 @@ def query_codex_quota(
             resp = sess.get(USAGE_URL, **kwargs)
             status = int(resp.status_code or 0)
             if status != 200:
-                from .sub2_bridge import explicit_token_revoked
+                from .sub2_bridge import explicit_token_revoked, safe_sub2_error
                 revoked = status == 401 and explicit_token_revoked(resp.text or "")
+                message = safe_sub2_error(resp.text or "", secrets=[tok])[:180]
                 raise ProtocolError(
-                    f"Codex 额度接口返回 HTTP {status}: {(resp.text or '')[:180]}",
+                    f"Codex 额度接口返回 HTTP {status}: {message}",
                     code="token_revoked" if revoked else f"quota_http_{status}",
                     status=status,
                     retryable=status in {403, 408, 425, 429, 500, 502, 503, 504},
@@ -1807,7 +1808,9 @@ def query_codex_quota(
         except ProtocolError:
             raise
         except Exception as exc:
-            raise ProtocolError(f"查询 Codex 额度异常: {exc}", code="quota_network_error", retryable=True) from exc
+            from .sub2_bridge import safe_sub2_error
+            raise ProtocolError(f"查询 Codex 额度异常: {safe_sub2_error(exc, secrets=[tok])}",
+                                code="quota_network_error", retryable=True) from None
 
 
 def mother_promote_all(profile_name: str, settings: Settings, *, router: ProxyHealthRouter | None = None) -> dict[str, Any]:
