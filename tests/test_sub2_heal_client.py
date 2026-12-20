@@ -170,6 +170,170 @@ def test_apply_can_disable_group_sync_without_changing_default(sync_groups):
     assert json.loads(http.calls[0][2]["data"]) == sub2_bridge.build_apply_oauth_payload(oauth)
 
 
+@pytest.mark.parametrize("remote_id,returned_id", [(648, 648), ("648", 648), (648, "648"), ("648", "648")])
+@pytest.mark.parametrize("schedulable", [True, False])
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_set_schedulable_posts_only_flag_and_returns_confirmed_payload(remote_id, returned_id, schedulable, wrapped):
+    raw = account(id=returned_id, schedulable=schedulable, group_ids=[7, 8], priority=73)
+    payload = {"code": 0, "data": raw} if wrapped else {"code": 0, **raw}
+    client, http = client_for((200, payload), api_key="private-api", group_ids=(99,), priority=12)
+    assert client.set_schedulable(remote_id, schedulable) == payload
+    assert len(http.calls) == 1
+    method, path, request = http.calls[0]
+    assert (method, path) == ("POST", DETAIL + "/schedulable")
+    assert json.loads(request["data"]) == {"schedulable": schedulable}
+    assert request["headers"]["x-api-key"] == "private-api"
+    assert client.cfg.group_ids == (99,) and client.cfg.priority == 12
+
+
+def test_set_schedulable_defaults_to_enabling():
+    payload = {"code": 0, "data": {"id": 1, "schedulable": True}}
+    client, http = client_for((200, payload))
+    assert client.set_schedulable(1) == payload
+    assert http.calls[0][:2] == ("POST", "/api/v1/admin/accounts/1/schedulable")
+    assert json.loads(http.calls[0][2]["data"]) == {"schedulable": True}
+
+
+@pytest.mark.parametrize("remote_id", [
+    None, "", True, False, 0, -1, 648.0, [], {}, b"648", "0", "00", "0648", "+648", "-648",
+    "648.0", " 648", "648 ", "648\n", "６４８", "648/clear-error", "648?other=1", "private-input",
+])
+def test_set_schedulable_refuses_invalid_ids_before_guard_or_request(remote_id):
+    client, http = client_for()
+    def guard():
+        pytest.fail("Invalid IDs must be rejected before transport")
+    with pytest.raises(ProtocolError) as caught:
+        client.set_schedulable(remote_id, before_request=guard)
+    assert caught.value.code == "sub2_invalid_account_id" and not caught.value.retryable
+    assert "private-input" not in str(caught.value) and not http.calls
+
+
+@pytest.mark.parametrize("schedulable", [None, 0, 1, 0.0, 1.0, "true", "false", "", [], {}])
+def test_set_schedulable_refuses_non_boolean_input(schedulable):
+    client, http = client_for()
+    def guard():
+        pytest.fail("Invalid flags must be rejected before transport")
+    with pytest.raises(ProtocolError) as caught:
+        client.set_schedulable(648, schedulable, before_request=guard)
+    assert caught.value.code == "sub2_invalid_schedulable" and not caught.value.retryable
+    assert not http.calls
+
+
+@pytest.mark.parametrize("payload", [
+    None, [], {}, "not json", {"code": 0}, {"code": 0, "data": None}, {"code": 0, "data": []},
+    {"code": 0, "data": "invalid"}, {"code": 0, "data": {}},
+    {"code": 0, "data": {"schedulable": True}}, {"code": 0, "data": {"id": 648}},
+    *[{"code": 0, "data": {"id": value, "schedulable": True}}
+      for value in (None, 649, "0648", "648 ", "６４８", True, 648.0, [], {})],
+    *[{"code": 0, "data": {"id": 648, "schedulable": value}}
+      for value in (None, False, "true", "false", 1, 0, [], {})],
+    {"data": {"id": 648, "schedulable": True}}, {"id": 648, "schedulable": True},
+    *[{"code": value, "data": {"id": 648, "schedulable": True}}
+      for value in (None, False, True, "0", 0.0, 200, 401)],
+    {"code": 0, "id": 648, "schedulable": True, "data": None},
+    {"code": 0, "id": 648, "schedulable": True, "data": {"id": 649, "schedulable": True}},
+])
+def test_set_schedulable_rejects_invalid_or_incomplete_confirmation(payload):
+    client, http = client_for((200, payload))
+    with pytest.raises(ProtocolError) as caught:
+        client.set_schedulable(648)
+    assert caught.value.code == "sub2_invalid_schedulable" and not caught.value.retryable
+    assert len(http.calls) == 1
+
+
+@pytest.mark.parametrize("schedulable,returned", [(False, True), (False, 0), (False, "false"), (True, 1)])
+def test_set_schedulable_requires_exact_boolean_for_both_directions(schedulable, returned):
+    client, http = client_for((200, {"code": 0, "data": {"id": 1, "schedulable": returned}}))
+    with pytest.raises(ProtocolError):
+        client.set_schedulable(1, schedulable)
+    assert len(http.calls) == 1
+
+
+def test_set_schedulable_rejects_boolean_returned_id_for_id_one():
+    client, _ = client_for((200, {"code": 0, "data": {"id": True, "schedulable": True}}))
+    with pytest.raises(ProtocolError):
+        client.set_schedulable(1)
+
+
+def test_set_schedulable_invalid_confirmation_does_not_expose_response_secrets():
+    secrets = ["private-api", "private-access", "private-refresh", "private-id"]
+    payload = {"code": 401, "message": " ".join(secrets), "data": account(credentials={
+        "access_token": secrets[1], "refresh_token": secrets[2], "id_token": secrets[3],
+    })}
+    client, _ = client_for((200, payload), api_key=secrets[0])
+    with pytest.raises(ProtocolError) as caught:
+        client.set_schedulable(648)
+    assert all(secret not in str(caught.value) for secret in secrets)
+
+
+def test_set_schedulable_network_error_is_redacted_and_not_replayed():
+    client, http = client_for(RuntimeError("private-api failed"), api_key="private-api")
+    client.cfg.retries = 3
+    with pytest.raises(ProtocolError) as caught:
+        client.set_schedulable(648)
+    assert caught.value.code == "sub2_network_error" and caught.value.retryable
+    assert "private-api" not in str(caught.value) and len(http.calls) == 1
+
+
+def test_set_schedulable_checks_guard_after_request_slot_wait(monkeypatch):
+    client, http = client_for()
+    valid, checks = True, []
+    def wait(base):
+        nonlocal valid
+        valid = False
+    def guard():
+        checks.append(valid)
+        return valid
+    monkeypatch.setattr(client, "_wait_request_slot", wait)
+    with pytest.raises(ProtocolError) as caught:
+        client.set_schedulable(648, before_request=guard)
+    assert caught.value.code == "sub2_push_cancelled" and not caught.value.retryable
+    assert checks == [False] and not http.calls
+
+
+@pytest.mark.parametrize("cancel", ["guard", "event"])
+def test_set_schedulable_cancelled_before_request_never_writes(cancel):
+    client, http = client_for()
+    client.cancel_event = threading.Event()
+    if cancel == "event":
+        client.cancel_event.set()
+    with pytest.raises(ProtocolError) as caught:
+        client.set_schedulable(648, before_request=lambda: cancel != "guard")
+    assert caught.value.code == ("sub2_cancelled" if cancel == "event" else "sub2_push_cancelled")
+    assert not caught.value.retryable and not http.calls
+
+
+@pytest.mark.parametrize("cancel", [None, "guard", "event"])
+def test_set_schedulable_rechecks_guard_on_rate_limit_and_does_not_retry_after_cancellation(monkeypatch, cancel):
+    payload = {"code": 0, "data": {"id": 648, "schedulable": True}}
+    client, http = client_for((429, {"message": "rate limited"}), (200, payload))
+    client.cfg.retries = 3
+    client.cancel_event = threading.Event()
+    valid, checks, limits = True, [], []
+    def guard():
+        checks.append(valid)
+        return valid
+    def rate_limited(delay, attempt):
+        nonlocal valid
+        limits.append(attempt)
+        if cancel == "guard":
+            valid = False
+        elif cancel == "event":
+            client.cancel_event.set()
+    client.on_rate_limit = rate_limited
+    monkeypatch.setattr(client, "_retry_after", lambda response, attempt: 0)
+    if cancel is None:
+        assert client.set_schedulable(648, before_request=guard) == payload
+        assert checks == [True, True] and len(http.calls) == 2
+    else:
+        with pytest.raises(ProtocolError) as caught:
+            client.set_schedulable(648, before_request=guard)
+        assert caught.value.code == ("sub2_cancelled" if cancel == "event" else "sub2_push_cancelled")
+        assert not caught.value.retryable and len(http.calls) == 1 and len(http.responses) == 1
+        assert checks == ([True] if cancel == "event" else [True, False])
+    assert limits == [1]
+
+
 @pytest.mark.parametrize("body", [
     "", "data: {", "data: []\n\n", {"code": 0}, {"code": 0, "data": {"success": True}},
     sse({"type": "test_start", "success": True}), sse({"type": "test_complete"}),
@@ -249,7 +413,7 @@ def test_known_remote_tokens_are_redacted_before_any_transport_truncation(status
     assert "unique-pr" not in output
 
 
-@pytest.mark.parametrize("method", ["get_account", "test_account"])
+@pytest.mark.parametrize("method", ["get_account", "test_account", "set_schedulable"])
 @pytest.mark.parametrize("status", [401, 403, 404, 429, 500])
 def test_transport_http_errors_stay_protocol_errors_and_redact_api_key(method, status):
     client, http = client_for((status, {"message": "private-api failed"}), api_key="private-api")
