@@ -282,3 +282,12 @@ def test_plus_manual_new_oauth_ends_old_recovery_atomically(plus, manual_push):
     assert plus.fake.tests == ['101']
     plus.healer._oauth_fetcher.assert_not_called()
     plus.healer._token_refresher.assert_not_called()
+
+
+def test_plus_oauth_without_sub2_source_still_saves_credentials(plus, monkeypatch):
+    monkeypatch.setenv('SUB2API_API_BASE', '')
+    plus.settings.update_env({'SUB2API_API_BASE': ''})
+    assert run_plus(plus, 'oauth')['succeeded'] == 1
+    assert current(plus)['access_token'] == 'new-at'
+    assert current(plus)['workspace_id'] == 'personal-a'
+    assert not plus.fake.applied

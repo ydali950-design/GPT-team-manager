@@ -136,7 +136,8 @@ class PlusService:
         self.validate_oauth(account, result, target)
         if h._cancelled(cfg):
             return "skipped"
-        self._update(account, heal_source=cfg.api_base.strip().rstrip("/"), heal_state="pending_apply",
+        source = cfg.api_base.strip().rstrip("/")
+        self._update(account, heal_source=source, heal_state="pending_apply" if source else "",
             workspace_id=result.account_id, plan_type=result.plan_type,
             access_token=result.access_token, refresh_token=result.refresh_token, id_token=result.id_token,
             expires_at=result.expires_at, last_refresh=result.last_refresh, status="ready", message="Plus 个人凭证已更新")
