@@ -8,6 +8,7 @@ from teamctl.vendor.oauth_protocol import CodexOAuthResult, ProtocolError
 from teamctl.vendor.totp import normalize_totp_secret
 
 from .plus_pool import PlusPoolStore
+from .sub2_quota import measure_oauth_for_push
 
 
 class PlusService:
@@ -161,21 +162,25 @@ class PlusService:
             raise ValueError("Plus 账号绑定了其他 Sub2 地址，请先核对映射")
         client = h._client_factory(cfg)
         client.cancel_event = h._stop_event
-        remote = h._read_remote(client, cfg)
-        _, multi = h._inventory(remote)
-        if account["email"] in multi:
-            raise ValueError("同邮箱关联多个空间，跳过推送")
-        if any(not row["email"] for row in remote):
-            raise ValueError("远端记录缺少邮箱，无法确认唯一性")
-        same = [r for r in remote if r["email"] == account["email"]]
 
         def unchanged():
             current = self.store.get(account["id"], include_secrets=True)
             return not h._cancelled(cfg) and current is not None and current["revision"] == account["revision"]
 
-        if len(same) > 1:
-            raise ValueError("远端同邮箱重复，请先清理重复记录")
-        if same:
+        def target_id():
+            remote = h._read_remote(client, cfg)
+            _, multi = h._inventory(remote)
+            if account["email"] in multi:
+                raise ValueError("同邮箱关联多个空间，跳过推送")
+            if any(not row["email"] for row in remote):
+                raise ValueError("远端记录缺少邮箱，无法确认唯一性")
+            same = [r for r in remote if r["email"] == account["email"]]
+            if len(same) > 1:
+                raise ValueError("远端同邮箱重复，请先清理重复记录")
+            if not same:
+                if account["sub2_account_id"] and any(r["remote_id"] == account["sub2_account_id"] for r in remote):
+                    raise ValueError("原绑定 ID 已属于其他身份，未新建")
+                return ""
             row = same[0]
             sid = row["remote_id"]
             # An absent old ID can be rebound only by this explicit manual push.
@@ -186,16 +191,31 @@ class PlusService:
             detail = h._classify(client.get_account(sid))
             if not detail["plus_identity_valid"] or any(detail[key] != row[key] for key in ("remote_id", "email", "workspace_id", "plan_type")):
                 raise ValueError("远端身份已变化，未覆盖")
-            if not unchanged():
-                return "skipped"
+            return sid
+
+        sid = target_id()
+        if not unchanged():
+            return "skipped"
+        oauth, quota = measure_oauth_for_push(oauth, quota_fn=h.matrix._quota_fn,
+            proxy=h.scheduler._pick_proxy(), expected_plan="plus", cancel_event=h._stop_event)
+        if not unchanged():
+            return "skipped"
+        # Advance the caller's expected revision after our own CAS write.
+        account.update(self._update(account, plan_type=oauth.plan_type,
+            quota_json=json.dumps(quota, ensure_ascii=False)))
+        if not unchanged():
+            return "skipped"
+        if target_id() != sid:
+            raise ValueError("测额度期间远端目标已变化，未推送，请刷新后重试")
+        if not unchanged():
+            return "skipped"
+        if sid:
             applied = client.apply_oauth_credentials(sid, oauth, sync_groups=False)
             data = applied.get("data", applied) if isinstance(applied, dict) else None
             if (not isinstance(data, dict) or str(data.get("id") or "") != sid
                     or ("code" in applied and (type(applied["code"]) is not int or applied["code"] != 0))):
                 raise ValueError("远端未确认原账号更新，请同步核对")
         else:
-            if account["sub2_account_id"] and any(r["remote_id"] == account["sub2_account_id"] for r in remote):
-                raise ValueError("原绑定 ID 已属于其他身份，未新建")
             created = client.push_missing_oauth_result(oauth, name=account["email"], before_create=unchanged)
             sid = str(created.get("id") or "")
             if not re.fullmatch(r"[1-9][0-9]*", sid):
