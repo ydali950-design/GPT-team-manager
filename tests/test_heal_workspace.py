@@ -1,6 +1,7 @@
 """Offline contract tests: fresh login, complete discovery, seats and membership."""
 from copy import deepcopy
 from threading import Event
+from traceback import format_exception
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import quote
@@ -57,7 +58,7 @@ def env(monkeypatch):
     state = SimpleNamespace(
         responses=[discovery(), {"plan_type": "team", "seats_in_use": 1, "seats_entitled": 5}, page()],
         login_data={"user": {"email": EMAIL}, "accessToken": TOKEN},
-        transports=[], sessions=[], calls=[], expected_workspace=WORKSPACE,
+        transports=[], sessions=[], calls=[], expected_workspace=WORKSPACE, close_error=None,
     )
     forbidden = []
 
@@ -117,6 +118,8 @@ def env(monkeypatch):
 
         def close(self):
             self.closed += 1
+            if state.close_error is not None:
+                raise state.close_error
 
     def create_session(**kwargs):
         session = REAL_PROTOCOL_SESSION(http_session=OfflineTransport(), **kwargs)
@@ -529,6 +532,33 @@ def test_setup_failure_is_sanitized(env):
     env.factory.side_effect = RuntimeError("fixture-secret-setup")
     refused()
     env.login.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["success", "login_failure", "discovery_failure", "membership_failure", "cancelled"])
+def test_real_protocol_close_suppresses_transport_secrets_and_preserves_outcome(env, capsys, outcome):
+    secrets = (PASSWORD, TOTP, TOKEN, "fixture-session-cookie")
+    env.close_error = RuntimeError(" ".join(secrets))
+    if outcome == "login_failure":
+        env.login.side_effect = protocol_login.ProtocolError("fixture-login", code="password_incorrect")
+    elif outcome == "discovery_failure":
+        env.responses[0] = {}
+    elif outcome == "membership_failure":
+        env.responses[-1] = page([])
+    elif outcome == "cancelled":
+        env.login.side_effect = protocol_login.ProtocolError("fixture-login", code="cancelled")
+    if outcome == "success":
+        result = read()
+        assert result == {"email": EMAIL, "workspace_id": WORKSPACE,
+                          "seats_used": 1, "seats_entitled": 5}
+        visible = repr(result)
+    else:
+        code = {"login_failure": "password_incorrect", "discovery_failure": "identity_mismatch",
+                "membership_failure": "membership_unverified", "cancelled": "sub2_cancelled"}[outcome]
+        visible = "".join(format_exception(refused(code)))
+    assert env.sessions[0].close.__func__ is REAL_PROTOCOL_SESSION.close
+    assert env.transports[0].closed == 1
+    captured = capsys.readouterr()
+    assert all(secret not in visible + captured.out + captured.err for secret in secrets)
 
 
 def test_target_path_is_escaped_without_changing_identity(env):
