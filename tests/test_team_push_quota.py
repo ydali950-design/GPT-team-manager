@@ -166,7 +166,7 @@ def change(ctx, kind):
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
-@pytest.mark.parametrize("plan", ["team", "business", "enterprise"])
+@pytest.mark.parametrize("plan", ["team", "business", "enterprise", "self_serve_business_prolite"])
 @pytest.mark.parametrize("remaining", [0, 42])
 def test_quota_then_store_then_payload_uses_measured_plan(push_case, entry, plan, remaining):
     ctx = push_case

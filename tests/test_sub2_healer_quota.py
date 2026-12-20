@@ -13,7 +13,8 @@ from test_plus_service import plus, current, run as run_plus
 from teamctl.vendor.oauth_protocol import ProtocolError
 
 
-def test_heal_measures_new_token_then_persists_and_pushes_measured_type(case):
+@pytest.mark.parametrize('plan', ['business', 'self_serve_business_prolite'])
+def test_heal_measures_new_token_then_persists_and_pushes_measured_type(case, plan):
     case.db.update_fields(case.aid, chatgpt_account_id='space-a', sub2_account_id='101')
     case.db.upsert_seat_credential(EMAIL, 'space-a', plan_type='chatgptteamplan')
     order = []
@@ -21,15 +22,15 @@ def test_heal_measures_new_token_then_persists_and_pushes_measured_type(case):
         assert kw['access_token'] == 'new-at' and kw['chatgpt_account_id'] == 'space-a'
         assert not case.fake.applied
         order.append('quota')
-        return dict(ok=True, plan_type='business', allowed=False, primary={'remaining_percent': 0})
+        return dict(ok=True, plan_type=plan, allowed=False, primary={'remaining_percent': 0})
     case.healer.matrix._quota_fn.side_effect = quota
     case.fake.after_apply = lambda: order.append('apply')
     assert run(case)['succeeded'] == 1
     assert order == ['quota', 'apply']
-    assert case.fake.applied[0][1].plan_type == 'business'
+    assert case.fake.applied[0][1].plan_type == plan
     seat = case.db.get_seat_credential(case.cid)
-    assert seat['plan_type'] == 'business' and seat['quota_ok'] == 1 and seat['quota_5h_pct'] == 0
-    assert case.db.get_account(case.aid)['plan_type'] == 'business'
+    assert seat['plan_type'] == plan and seat['quota_ok'] == 1 and seat['quota_5h_pct'] == 0
+    assert case.db.get_account(case.aid)['plan_type'] == plan
     assert case.fake.tests == ['101']
 
 

@@ -9,7 +9,8 @@ from teamctl.vendor.oauth_protocol import ProtocolError
 from .sub2_bridge import safe_sub2_error
 
 
-_TEAM_PLANS = frozenset({"team", "business", "enterprise", "edu"})
+# Includes the exact Business type observed in a successful workspace quota response.
+_TEAM_PLANS = frozenset({"team", "business", "enterprise", "edu", "self_serve_business_prolite"})
 _PAID_PLANS = _TEAM_PLANS | {"plus", "pro"}
 
 

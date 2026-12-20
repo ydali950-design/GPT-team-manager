@@ -19,6 +19,19 @@ def test_exact_credential_measured_and_returned_type_used_without_changing_token
     assert quota == measure.return_value
 
 
+@pytest.mark.parametrize("expected", ["paid", "team"])
+def test_observed_business_prolite_quota_is_accepted_without_rewriting_type(expected):
+    # Sanitized normalized response observed on the affected workspace.
+    measured = {"ok": True, "plan_type": "self_serve_business_prolite", "allowed": True,
+                "limit_reached": False,
+                "primary": {"remaining_percent": 100, "used_percent": 0, "reset_at": 1798395513},
+                "secondary": None, "checked_at": "2026-12-20T18:18:33.742845+00:00"}
+    original = oauth(plan_type="chatgptteamplan")
+    result, quota = measure_oauth_for_push(original, quota_fn=Mock(return_value=measured), expected_plan=expected)
+    assert result.plan_type == "self_serve_business_prolite" and quota == measured
+    assert {**vars(original), "plan_type": result.plan_type} == vars(result)
+
+
 @pytest.mark.parametrize("plan", ["team", "business", "enterprise", "edu", "plus", "pro"])
 def test_successful_paid_measurement_preserves_actual_type_and_zero_quota(plan):
     measured = {"ok": True, "plan_type": plan, "allowed": False, "primary": {"remaining_percent": 0}, "secondary": None}
@@ -35,7 +48,8 @@ def test_missing_or_unconfirmed_plan_blocks_push(response):
         measure_oauth_for_push(oauth(), quota_fn=Mock(return_value=response))
 
 
-@pytest.mark.parametrize("expected,plan", [("team", "plus"), ("team", "pro"), ("plus", "business"), ("plus", "team")])
+@pytest.mark.parametrize("expected,plan", [("team", "plus"), ("team", "pro"), ("plus", "business"),
+                                         ("plus", "team"), ("plus", "self_serve_business_prolite")])
 def test_pool_type_drift_is_not_accepted(expected, plan):
     with pytest.raises(ProtocolError) as err:
         measure_oauth_for_push(oauth(), quota_fn=lambda **kw: {"ok": True, "plan_type": plan}, expected_plan=expected)
