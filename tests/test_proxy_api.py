@@ -28,9 +28,14 @@ def proxy_api(tmp_path, monkeypatch):
                      start_proxy_chain=False, start_auto_manager=False)
     client = app.test_client()
     assert client.post("/login", json={"password": "proxy-test-password"}).status_code == 200
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    for _ in range(50):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        if 1024 <= port <= 65000:
+            break
+    else:
+        raise OSError("无法分配本地测试端口")
     yield SimpleNamespace(client=client, app=app, chain=chain, settings=settings, port=port)
     chain.stop()
     app.extensions["sub2_healer"].close()
@@ -85,3 +90,13 @@ def test_proxy_settings_require_login(proxy_api):
         action="save_and_start", base_port=proxy_api.port, upstreams_text="http://127.0.0.1:65432"))
     assert response.status_code == 401
     assert proxy_api.chain.status()["running"] is False
+
+
+def test_https_upstream_returns_safe_actionable_error(proxy_api):
+    response = proxy_api.client.post("/api/proxy-chain/action", json=dict(
+        action="save_and_start", base_port=proxy_api.port,
+        upstreams_text="https://user:private-password@proxy.example:8443"))
+    assert response.status_code == 400
+    assert "仅支持 HTTP 上游" in response.get_json()["error"]
+    assert "private-password" not in response.get_data(as_text=True)
+    assert not proxy_api.settings.proxy_chain_path.exists()

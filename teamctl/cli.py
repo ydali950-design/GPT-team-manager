@@ -766,7 +766,7 @@ def cmd_proxy(args, api: TeamAPI | None = None) -> int:
     else:
         print("  (空 - 直连)")
     chain_cfg = ProxyChainManager(config.PROXY_CHAIN_FILE).load_config()
-    print(f"\n链式代理配置 ({config.PROXY_CHAIN_FILE}): "
+    print(f"\n上游代理转发配置 ({config.PROXY_CHAIN_FILE}): "
           f"enabled={chain_cfg['enabled']} "
           f"base_port={chain_cfg['base_port']} upstreams={len(chain_cfg['upstreams'])}")
     return 0

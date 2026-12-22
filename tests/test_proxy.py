@@ -417,6 +417,15 @@ class ProxyChainDirectTests(unittest.TestCase):
                 self.assertEqual(str(raised.exception), "无效的 HTTP 代理格式")
                 self.assertNotIn("private-password", str(raised.exception))
 
+    def test_https_upstream_is_rejected_instead_of_sending_plaintext(self):
+        with patch("teamctl.proxy_chain.asyncio.open_connection") as connect:
+            with self.assertRaisesRegex(ValueError, "仅支持 HTTP 上游"):
+                self.manager.configure(enabled=True, base_port=self.base_port,
+                                       upstreams=["https://user:private-password@proxy.example:8443"])
+        connect.assert_not_called()
+        self.assertFalse(self.chain_file.exists())
+        self.assertFalse(self.manager.status()["running"])
+
     def test_cli_status_omits_first_hop(self):
         from teamctl import cli
 

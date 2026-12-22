@@ -54,12 +54,14 @@ def parse_proxy_lines(raw: Any) -> list[str]:
             port = parsed.port
         except ValueError:
             raise ValueError("无效的 HTTP 代理格式") from None
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname or not port:
+        if parsed.scheme.lower() == "https":
+            raise ValueError("本地转发仅支持 HTTP 上游，请使用 http:// 代理地址；HTTPS 目标网站可通过 CONNECT 访问")
+        if parsed.scheme.lower() != "http" or not parsed.hostname or not port:
             raise ValueError("无效的 HTTP 代理格式")
         if item not in cleaned:
             cleaned.append(item)
     if len(cleaned) > MAX_CHAIN_UPSTREAMS:
-        raise ValueError(f"单次最多支持 {MAX_CHAIN_UPSTREAMS} 条链式上游代理")
+        raise ValueError(f"单次最多支持 {MAX_CHAIN_UPSTREAMS} 条上游代理")
     return cleaned
 
 
@@ -323,7 +325,7 @@ class ProxyChainManager:
                 self._active_proxies = local_urls
                 self._last_error = ""
             except Exception as exc:
-                self._last_error = f"启动链式代理失败: {exc}"
+                self._last_error = f"启动代理转发失败: {exc}"
                 raise ValueError(self._last_error) from exc
             return self.status()
 
@@ -342,7 +344,7 @@ class ProxyChainManager:
             raise ValueError("起始端口必须在 1024 - 65000 之间")
         parsed_upstreams = parse_proxy_lines(upstreams)
         if enabled and not parsed_upstreams:
-            raise ValueError("启用链式代理时至少需要填写 1 条上游代理")
+            raise ValueError("启动代理转发时至少需要填写 1 条上游代理")
         if port_num + max(1, len(parsed_upstreams)) - 1 > 65535:
             raise ValueError("起始端口加上代理数量超过了最大端口号 65535")
 
