@@ -767,7 +767,7 @@ def cmd_proxy(args, api: TeamAPI | None = None) -> int:
         print("  (空 - 直连)")
     chain_cfg = ProxyChainManager(config.PROXY_CHAIN_FILE).load_config()
     print(f"\n链式代理配置 ({config.PROXY_CHAIN_FILE}): "
-          f"enabled={chain_cfg['enabled']} first_hop={mask_proxy_url(chain_cfg['first_hop']) or '(直连)'} "
+          f"enabled={chain_cfg['enabled']} "
           f"base_port={chain_cfg['base_port']} upstreams={len(chain_cfg['upstreams'])}")
     return 0
 
@@ -999,7 +999,7 @@ def _is_port_listening(host: str, port: int) -> bool:
 
 
 def _ensure_cli_chain():
-    """若配置了二跳链式代理且本地端口尚未由 web.py 启动，则为本次 CLI 临时拉起。"""
+    """若配置了本地转发代理且端口尚未由 web.py 启动，则为本次 CLI 临时拉起。"""
     from .proxy_chain import ProxyChainManager
 
     mgr = ProxyChainManager(config.PROXY_CHAIN_FILE)
@@ -1012,7 +1012,7 @@ def _ensure_cli_chain():
         mgr.start_from_config()
         return mgr
     except Exception as exc:
-        print(f"[警告] 自动启动二跳链式代理失败: {exc}", file=sys.stderr)
+        print(f"[警告] 自动启动本地转发代理失败: {exc}", file=sys.stderr)
         return None
 
 
