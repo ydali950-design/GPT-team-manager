@@ -1414,18 +1414,23 @@ def create_app(
         action = str(body.get("action") or "status").strip().lower()
         if action == "save_and_start":
             cfg = chain.load_config()
-            first_hop = str(body.get("first_hop") or cfg.get("first_hop") or "http://127.0.0.1:7897").strip()
-            raw_up = body.get("upstreams_text") or body.get("upstreams")
-            upstreams = _parse_upstream_text(raw_up) if isinstance(raw_up, str) else list(cfg.get("upstreams") or [])
+            raw_up = body.get("upstreams_text", body.get("upstreams", cfg.get("upstreams", [])))
+            if isinstance(raw_up, str):
+                upstreams = _parse_upstream_text(raw_up)
+            elif isinstance(raw_up, list) and all(isinstance(item, str) for item in raw_up):
+                upstreams = raw_up
+            else:
+                return jsonify({"ok": False, "error": "上游代理必须为文本或字符串列表"}), 400
             try:
                 base_port = int(body.get("base_port") or cfg.get("base_port") or 31300)
             except (TypeError, ValueError):
                 return jsonify({"ok": False, "error": "base_port 必须为数字"}), 400
             if base_port < 1024 or base_port > 65000:
                 return jsonify({"ok": False, "error": "base_port 需在 1024..65000 之间"}), 400
-            cfg.update({"enabled": True, "first_hop": first_hop, "base_port": base_port, "upstreams": upstreams})
-            chain.save_config(cfg)
-            st = chain.start_from_config()
+            try:
+                st = chain.configure(enabled=True, base_port=base_port, upstreams=upstreams)
+            except ValueError as exc:
+                return jsonify({"ok": False, "error": str(exc)}), 400
             if st.get("local_proxies"):
                 settings.update_env({"PROXY_POOL": json.dumps(st["local_proxies"])})
                 team_config.set_global_proxy_pool(st["local_proxies"])
