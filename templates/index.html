@@ -589,25 +589,22 @@
           </div>
         </div>
 
-        <!-- Proxy Smart Router & Chain Config -->
+        <!-- Proxy Smart Router & Upstream Config -->
         <div class="card settings-card">
           <div class="card-head">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <h3>🌐 智能代理路由与多口代理链（CF 403 自动冷却 · 节点测速）</h3>
+              <h3>🌐 智能代理路由与上游代理（CF 403 自动冷却 · 节点测速）</h3>
               <span id="proxyHealthBadge" class="pill muted"><span class="dot"></span>代理池检测中</span>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button id="btnChainProbe" class="btn sm cyan" title="并发探测 chatgpt.com/auth/login 与 auth.openai.com/oauth/authorize，自动将 403 CF 脏出口打入冷却">探活测速（踢除 CF 脏 IP）</button>
               <button id="btnChainReset" class="btn sm">重置冷却</button>
-              <button id="btnChainStart" class="btn sm primary">保存并启动链</button>
-              <button id="btnChainStop" class="btn sm danger">停止链</button>
+              <button id="btnChainStart" class="btn sm primary">保存并启动转发</button>
+              <button id="btnChainStop" class="btn sm danger">停止转发</button>
             </div>
           </div>
+          <p class="muted-note">本机直接连接上游代理，通过本地端口提供代理转发。</p>
           <div class="form-grid">
-            <label>
-              <span>前置代理 (Clash/Mihomo First Hop)</span>
-              <input id="cfgChainFirstHop" type="text" placeholder="http://127.0.0.1:7897">
-            </label>
             <label>
               <span>起始本地端口 (base_port)</span>
               <input id="cfgChainBasePort" type="number" value="31300">
@@ -956,6 +953,6 @@
   <div id="toast" class="toast" hidden></div>
   <script src="/static/api.js?v=20261215_sync1"></script>
   <script src="/static/plus.js?v=plus_pool1"></script>
-  <script src="/static/app.js?v=healer_scheduling1"></script>
+  <script src="/static/app.js?v=direct_upstream1"></script>
 </body>
 </html>

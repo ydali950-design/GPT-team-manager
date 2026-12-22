@@ -956,7 +956,7 @@
       } else {
         const st = state.proxyChainStatus || {};
         setProperty(badge, "className", `pill ${st.running ? "ok" : "muted"}`);
-        setHtml(badge, `<span class="dot"></span>${st.running ? `代理链 ${st.active_count || 0}口` : "直连模式"}`);
+        setHtml(badge, `<span class="dot"></span>${st.running ? `代理转发 ${st.active_count || 0}口` : "直连模式"}`);
       }
     }
     if (state.activeTab !== "settings") return;
@@ -1770,7 +1770,6 @@
     const st = pc.status || {};
     state.proxyChainStatus = st;
     if (Array.isArray(res.proxies)) state.proxies = res.proxies;
-    $("#cfgChainFirstHop").value = cfg.first_hop || "http://127.0.0.1:7897";
     $("#cfgChainBasePort").value = cfg.base_port || 31300;
     $("#cfgChainUpstreams").value = (cfg.upstreams || []).join("\n");
     renderProxies();
@@ -3147,12 +3146,11 @@
           method: "POST",
           body: {
             action: "save_and_start",
-            first_hop: $("#cfgChainFirstHop").value.trim(),
             base_port: Number($("#cfgChainBasePort").value || 31300),
             upstreams_text: $("#cfgChainUpstreams").value,
           },
         });
-        showToast(`代理链已启动，本地端口 ${res.status?.active_count || 0} 个`);
+        showToast(`代理转发已启动，本地端口 ${res.status?.active_count || 0} 个`);
         await loadSettings();
       } catch (e) {
         showToast(e.message, "err");
@@ -3161,7 +3159,7 @@
 
     $("#btnChainStop")?.addEventListener("click", async () => {
       await api("/api/proxy-chain/action", { method: "POST", body: { action: "stop" } });
-      showToast("代理链已停止");
+      showToast("代理转发已停止");
       await loadSettings();
     });
 
